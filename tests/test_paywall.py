@@ -752,11 +752,14 @@ class TestWebhookHardening:
             obj2 = _session(customer_details=None, customer_email=None)
             resp2 = _post_event(stripe_client, _completed(obj2))
         assert resp2.status_code == 200
+        assert [e["email"] for e in _keys_in_file(key_mgr._data_path).values()] == ["buyer@example.com"]
 
-    @pytest.mark.parametrize("offset", [-301, 301, "abc", "12.5", ""])
+    @pytest.mark.parametrize("offset", [-301, 301, "abc", "decimal-now", ""])
     def test_webhook_rejects_stale_future_or_non_numeric_timestamp(self, stripe_client, key_mgr, offset):
         import api_wrapper.main as main_mod
         ts = str(int(time.time()) + offset) if isinstance(offset, int) else offset
+        if offset == "decimal-now":  # current, so only the "integer" rule can reject it
+            ts = f"{int(time.time())}.5"
         payload = json.dumps(_completed(_session())).encode()
         sig = _make_stripe_sig(_SECRET, payload, ts or "")
         if ts == "":
@@ -765,6 +768,67 @@ class TestWebhookHardening:
             resp = stripe_client.post("/api/webhook", content=payload, headers={"stripe-signature": sig})
         assert resp.status_code == 400
         assert not key_mgr._data_path.exists()
+
+    @pytest.mark.parametrize("skew,status", [(300, 200), (-300, 200), (301, 400), (-301, 400)])
+    def test_webhook_timestamp_tolerance_boundary(self, stripe_client, key_mgr, skew, status):
+        import api_wrapper.main as main_mod
+        now = 1_800_000_000
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), \
+             patch.object(main_mod, "_api_key_manager", key_mgr), \
+             patch.object(main_mod, "time", MagicMock(time=lambda: float(now))):
+            resp = _post_event(stripe_client, _completed(_session()), str(now + skew))
+        assert resp.status_code == status
+        assert key_mgr._data_path.exists() == (status == 200)
+
+    @pytest.mark.parametrize("event", [[], "x"])
+    def test_webhook_rejects_non_object_payload(self, stripe_client, key_mgr, event):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = _post_event(stripe_client, event)
+        assert resp.status_code == 400
+        assert not key_mgr._data_path.exists()
+
+    def test_webhook_rejections_are_logged_with_their_reason(self, stripe_client, key_mgr, caplog):
+        import logging
+        import api_wrapper.main as main_mod
+        caplog.set_level(logging.INFO)
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            _post_event(stripe_client, _completed(_session(payment_status="unpaid")))
+            assert "cs_test_1" in caplog.text and "payment_status" in caplog.text
+            _post_event(stripe_client, _completed(_session()), str(int(time.time()) - 4000))
+        assert "outside tolerance" in caplog.text
+
+    @pytest.mark.parametrize("body", [{"plan": "pro"}, {"plan": "pro", "email": None}], ids=["absent", "null"])
+    def test_checkout_accepts_null_or_absent_email(self, stripe_client, body):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), \
+             patch("urllib.request.urlopen", return_value=_FakeStripeResponse()):
+            resp = stripe_client.post("/api/checkout", json=body)
+        assert resp.status_code == 200
+        assert resp.json()["checkout_url"]
+
+    def test_checkout_rejects_non_string_email_before_calling_stripe(self, stripe_client):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), \
+             patch("urllib.request.urlopen", return_value=_FakeStripeResponse()) as urlopen:
+            resp = stripe_client.post("/api/checkout", json={"plan": "pro", "email": 42})
+        assert resp.status_code == 400
+        urlopen.assert_not_called()
+
+    @pytest.mark.parametrize("value", [None, "", 42])
+    def test_log_redaction_helpers_accept_any_value(self, value):
+        import server
+        assert server._email_hash(value) is None
+        assert server._key_prefix(value) is None
+
+    def test_webhook_redelivery_to_another_live_manager_creates_one_key(self, stripe_client, key_mgr, tmp_path):
+        """Two service processes: the second one loaded its cache before the first delivery."""
+        import api_wrapper.main as main_mod
+        other = ApiKeyManager(path=tmp_path / "keys.json", data_path=key_mgr._data_path)
+        for mgr in (key_mgr, other):
+            with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", mgr):
+                assert _post_event(stripe_client, _completed(_session())).status_code == 200
+        assert len(_keys_in_file(key_mgr._data_path)) == 1
 
     def test_webhook_redelivery_creates_one_key(self, stripe_client, key_mgr, tmp_path):
         import api_wrapper.main as main_mod
@@ -790,7 +854,9 @@ class TestWebhookHardening:
         assert "stripe_session_id" in inspect.signature(key_mgr.register_key).parameters
         first = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_x")
         before = key_mgr._data_path.read_text()
-        second = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_x")
+        with patch.object(key_mgr, "_atomic_write") as write:
+            second = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_x")
+        write.assert_not_called()
         assert second["key"] == first["key"]
         assert key_mgr._data_path.read_text() == before
         assert json.loads(before)[first["key"]]["stripe_session_id"] == "cs_x"
