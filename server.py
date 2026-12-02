@@ -746,8 +746,6 @@ def _record_mcp_scan(api_key: Optional[str], ip: str, tool_name: str,
         "plan": "pro" if api_key else "free",
         "scan_type": f"mcp_{tool_name}",
         "session_id": session_hash,
-        "frameworks_detected": [],
-        "files_scanned": 0,
         "result": result,
     }
     if duration_ms is not None:
