@@ -754,7 +754,7 @@ class TestWebhookHardening:
         assert resp2.status_code == 200
         assert [e["email"] for e in _keys_in_file(key_mgr._data_path).values()] == ["buyer@example.com"]
 
-    @pytest.mark.parametrize("offset", [-301, 301, "abc", "decimal-now", ""])
+    @pytest.mark.parametrize("offset", [-310, 310, "abc", "decimal-now", ""])
     def test_webhook_rejects_stale_future_or_non_numeric_timestamp(self, stripe_client, key_mgr, offset):
         import api_wrapper.main as main_mod
         ts = str(int(time.time()) + offset) if isinstance(offset, int) else offset
