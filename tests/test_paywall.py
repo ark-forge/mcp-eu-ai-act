@@ -374,8 +374,10 @@ class TestMCPServerLegacy:
 # Tests: Stripe endpoints in api_wrapper/main.py
 # ============================================================
 
-def _make_stripe_sig(secret: str, payload: bytes, timestamp: str = "1234567890") -> str:
-    """Helper: generate a valid Stripe-Signature header value."""
+def _make_stripe_sig(secret: str, payload: bytes, timestamp: str = None) -> str:
+    """Helper: generate a valid Stripe-Signature header value (timestamp defaults to now)."""
+    if timestamp is None:
+        timestamp = str(int(time.time()))
     signed = f"{timestamp}.{payload.decode('utf-8')}"
     sig = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
     return f"t={timestamp},v1={sig}"
@@ -532,8 +534,10 @@ class TestStripeWebhook:
             "type": "checkout.session.completed",
             "data": {
                 "object": {
+                    "id": "cs_test_registers_key",
+                    "payment_status": "paid",
                     "customer_email": "buyer@example.com",
-                    "metadata": {"plan": "pro", "email": "buyer@example.com"},
+                    "metadata": {"product": "mcp_scanner", "plan": "pro", "email": "buyer@example.com"},
                 }
             },
         }
@@ -598,6 +602,260 @@ class TestStripeWebhook:
                 headers={"stripe-signature": sig_header},
             )
         assert resp.status_code == 200
+
+
+# ============================================================
+# Tests: checkout tagging, webhook filtering, idempotence, logs, register
+# ============================================================
+
+_SECRET = "whsec_test_secret"
+
+
+def _stripe_cfg(**over):
+    cfg = {"secret_key": "sk_test", "webhook_secret": _SECRET, "price_pro": "price_pro_abc", "price_certified": "price_cert_abc"}
+    cfg.update(over)
+    return cfg
+
+
+def _session(**over):
+    obj = {
+        "id": "cs_test_1",
+        "payment_status": "paid",
+        "customer_email": "buyer@example.com",
+        "metadata": {"product": "mcp_scanner", "plan": "pro", "email": "buyer@example.com"},
+    }
+    obj.update(over)
+    return obj
+
+
+def _completed(obj):
+    return {"type": "checkout.session.completed", "data": {"object": obj}}
+
+
+def _post_event(client, event, timestamp=None):
+    payload = json.dumps(event).encode()
+    return client.post(
+        "/api/webhook",
+        content=payload,
+        headers={"stripe-signature": _make_stripe_sig(_SECRET, payload, timestamp),
+                 "content-type": "application/json"},
+    )
+
+
+def _keys_in_file(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+@pytest.fixture
+def key_mgr(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    return ApiKeyManager(path=tmp_path / "keys.json", data_path=data_dir / "api_keys.json")
+
+
+class _FakeStripeResponse:
+    def read(self):
+        return json.dumps({"id": "cs_test_abc123", "url": "https://checkout.stripe.com/pay/x"}).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+
+class TestWebhookHardening:
+
+    def test_checkout_tags_session_with_scanner_product(self, stripe_client):
+        import api_wrapper.main as main_mod
+        import urllib.parse
+        captured = {}
+
+        def capture(req, *a, **k):
+            captured.update(urllib.parse.parse_qs(req.data.decode()))
+            return _FakeStripeResponse()
+
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), \
+             patch("urllib.request.urlopen", side_effect=capture):
+            resp = stripe_client.post("/api/checkout", json={"plan": "pro", "email": "user@example.com"})
+        assert resp.status_code == 200
+        assert captured["metadata[product]"] == ["mcp_scanner"]
+
+    @pytest.mark.parametrize("metadata", [
+        pytest.param(None, id="metadata-null"),
+        pytest.param("absent", id="no-metadata"),
+        pytest.param({"product": "scanner_pro_subscription", "plan": "pro"}, id="other-product"),
+        pytest.param({"product": "mcp_scanner_x", "plan": "pro"}, id="prefix-of-ours"),
+    ])
+    def test_webhook_ignores_session_of_another_product(self, stripe_client, key_mgr, metadata):
+        import api_wrapper.main as main_mod
+        obj = _session()
+        if metadata == "absent":
+            del obj["metadata"]
+        else:
+            obj["metadata"] = metadata
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = _post_event(stripe_client, _completed(obj))
+        assert resp.status_code == 200
+        assert not key_mgr._data_path.exists()
+        assert key_mgr._keys == {}
+
+    @pytest.mark.parametrize("meta", [
+        {"product": "mcp_scanner"},
+        {"product": "mcp_scanner", "plan": "enterprise"},
+        {"product": "mcp_scanner", "plan": ""},
+        {"product": "mcp_scanner", "plan": "free"},
+    ])
+    def test_webhook_ignores_missing_or_unknown_plan(self, stripe_client, key_mgr, meta):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = _post_event(stripe_client, _completed(_session(metadata=meta)))
+        assert resp.status_code == 200
+        assert not key_mgr._data_path.exists()
+
+    @pytest.mark.parametrize("plan", ["pro", "certified"])
+    def test_webhook_creates_key_for_pro_and_certified(self, stripe_client, key_mgr, plan):
+        import api_wrapper.main as main_mod
+        obj = _session(metadata={"product": "mcp_scanner", "plan": plan})
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = _post_event(stripe_client, _completed(obj))
+        assert resp.status_code == 200
+        entries = list(_keys_in_file(key_mgr._data_path).values())
+        assert len(entries) == 1
+        assert entries[0]["plan"] == plan
+        assert entries[0]["email"] == "buyer@example.com"
+
+    @pytest.mark.parametrize("status", ["unpaid", None, "", "PAID"])
+    def test_webhook_ignores_unpaid_session(self, stripe_client, key_mgr, status):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = _post_event(stripe_client, _completed(_session(payment_status=status)))
+        assert resp.status_code == 200
+        assert not key_mgr._data_path.exists()
+
+    def test_webhook_accepts_trial_session(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = _post_event(stripe_client, _completed(_session(payment_status="no_payment_required")))
+        assert resp.status_code == 200
+        assert len(_keys_in_file(key_mgr._data_path)) == 1
+
+    def test_webhook_ignores_session_without_id_and_null_customer_details(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        obj = _session(customer_details=None)
+        del obj["id"]
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = _post_event(stripe_client, _completed(obj))
+            assert resp.status_code == 200
+            assert not key_mgr._data_path.exists()
+            # null customer_details, no customer_email: falls back to metadata email, no 500
+            obj2 = _session(customer_details=None, customer_email=None)
+            resp2 = _post_event(stripe_client, _completed(obj2))
+        assert resp2.status_code == 200
+
+    @pytest.mark.parametrize("offset", [-301, 301, "abc", "12.5", ""])
+    def test_webhook_rejects_stale_future_or_non_numeric_timestamp(self, stripe_client, key_mgr, offset):
+        import api_wrapper.main as main_mod
+        ts = str(int(time.time()) + offset) if isinstance(offset, int) else offset
+        payload = json.dumps(_completed(_session())).encode()
+        sig = _make_stripe_sig(_SECRET, payload, ts or "")
+        if ts == "":
+            sig = "t=,v1=" + sig.split("v1=")[1]
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = stripe_client.post("/api/webhook", content=payload, headers={"stripe-signature": sig})
+        assert resp.status_code == 400
+        assert not key_mgr._data_path.exists()
+
+    def test_webhook_redelivery_creates_one_key(self, stripe_client, key_mgr, tmp_path):
+        import api_wrapper.main as main_mod
+        event = _completed(_session())
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            assert _post_event(stripe_client, event).status_code == 200
+            assert _post_event(stripe_client, event).status_code == 200
+        assert len(_keys_in_file(key_mgr._data_path)) == 1
+
+        # Fresh manager (process restart) re-reading the same file
+        mgr2 = ApiKeyManager(path=tmp_path / "keys.json", data_path=key_mgr._data_path)
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", mgr2):
+            assert _post_event(stripe_client, event).status_code == 200
+        assert len(_keys_in_file(key_mgr._data_path)) == 1
+
+        # A different session still gets its own key
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", mgr2):
+            assert _post_event(stripe_client, _completed(_session(id="cs_test_2"))).status_code == 200
+        assert len(_keys_in_file(key_mgr._data_path)) == 2
+
+    def test_register_key_with_session_id_returns_existing_entry(self, key_mgr):
+        import inspect
+        assert "stripe_session_id" in inspect.signature(key_mgr.register_key).parameters
+        first = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_x")
+        before = key_mgr._data_path.read_text()
+        second = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_x")
+        assert second["key"] == first["key"]
+        assert key_mgr._data_path.read_text() == before
+        assert json.loads(before)[first["key"]]["stripe_session_id"] == "cs_x"
+
+    def test_register_key_without_session_id_is_unchanged(self, key_mgr):
+        a = key_mgr.register_key("a@example.com", "free")
+        b = key_mgr.register_key("a@example.com", "free")
+        assert a["key"] != b["key"]
+        assert "stripe_session_id" not in a
+
+    def test_webhook_keeps_existing_keys_valid(self, stripe_client, tmp_path):
+        import api_wrapper.main as main_mod
+        data_path = tmp_path / "data" / "api_keys.json"
+        data_path.parent.mkdir()
+        legacy = {"ak_legacy": {"plan": "pro", "active": True, "email": "old@example.com", "scans_total": 3}}
+        data_path.write_text(json.dumps(legacy))
+        mgr = ApiKeyManager(path=tmp_path / "keys.json", data_path=data_path)
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", mgr):
+            assert _post_event(stripe_client, _completed(_session())).status_code == 200
+            assert _post_event(stripe_client, _completed(_session())).status_code == 200
+        assert mgr.verify("ak_legacy") == {"email": "old@example.com", "plan": "pro"}
+        fresh = ApiKeyManager(path=tmp_path / "keys.json", data_path=data_path)
+        assert fresh.verify("ak_legacy") == {"email": "old@example.com", "plan": "pro"}
+        assert len(_keys_in_file(data_path)) == 2
+
+    def test_webhook_and_checkout_logs_have_no_key_nor_email(self, stripe_client, key_mgr, caplog):
+        import logging
+        import api_wrapper.main as main_mod
+        caplog.set_level(logging.DEBUG)
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), \
+             patch.object(main_mod, "_api_key_manager", key_mgr), \
+             patch("urllib.request.urlopen", return_value=_FakeStripeResponse()):
+            stripe_client.post("/api/checkout", json={"plan": "pro", "email": "buyer@example.com"})
+            assert _post_event(stripe_client, _completed(_session())).status_code == 200
+        full_key = next(iter(_keys_in_file(key_mgr._data_path)))
+        assert full_key not in caplog.text
+        assert full_key[:12] in caplog.text  # prefix is logged
+        assert "buyer@example.com" not in caplog.text
+        assert "example.com" not in caplog.text
+
+
+class TestRegisterNeverPro:
+
+    def test_register_api_never_creates_pro_key(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = stripe_client.post("/api/register", json={"email": "x@example.com", "plan": "pro"})
+        assert resp.status_code == 200
+        assert resp.json()["plan"] == "free"
+        entries = list(_keys_in_file(key_mgr._data_path).values())
+        assert [e["plan"] for e in entries] == ["free"]
+
+    def test_register_log_has_no_key_nor_email(self, stripe_client, key_mgr, tmp_path):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_api_key_manager", key_mgr):
+            resp = stripe_client.post("/api/register", json={"email": "x@example.com", "source": "cli"})
+        key = resp.json()["key"]
+        raw = (tmp_path / "registration_log.jsonl").read_text()
+        assert key not in raw
+        assert "x@example.com" not in raw
+        row = json.loads(raw.splitlines()[0])
+        assert "email" not in row and "key" not in row
+        assert row["api_key_prefix"] == key[:12] + "..."
+        assert len(row["email_hash"]) == 16
+        assert row["plan"] == "free" and row["source"] == "cli" and "ip" in row and "ts" in row
 
 
 # ============================================================
