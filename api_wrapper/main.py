@@ -385,13 +385,15 @@ async def checkout(request: Request):
         raise HTTPException(status_code=400, detail={"error": "Invalid JSON body"})
 
     plan = body.get("plan", "")
-    email = body.get("email", "")
+    email = body.get("email") or ""
 
     if plan not in ("pro", "certified"):
         raise HTTPException(
             status_code=400,
             detail={"error": f"Invalid plan '{plan}'. Must be 'pro' or 'certified'"},
         )
+    if not isinstance(email, str):
+        raise HTTPException(status_code=400, detail={"error": "email must be a string"})
 
     if plan == "pro":
         price_id = _STRIPE.get('price_pro', '')
@@ -486,7 +488,9 @@ async def webhook(request: Request):
         raise HTTPException(status_code=400, detail={"error": "Invalid signature"})
 
     # Replay window, checked after the signature (Stripe re-signs each redelivery)
-    if not re.fullmatch(r"[0-9]{1,15}", ts) or abs(time.time() - int(ts)) > _WEBHOOK_TOLERANCE_SECONDS:
+    skew = time.time() - int(ts) if re.fullmatch(r"[0-9]{1,15}", ts) else None
+    if skew is None or abs(skew) > _WEBHOOK_TOLERANCE_SECONDS:
+        logger.warning("Stripe webhook rejected: timestamp outside tolerance (skew=%s s)", skew)
         raise HTTPException(status_code=400, detail={"error": "Timestamp outside tolerance"})
 
     try:
@@ -504,13 +508,17 @@ async def webhook(request: Request):
         metadata = obj.get("metadata") or {}
         session_id = obj.get("id")
         plan = metadata.get("plan")
-        if (
-            metadata.get("product") != STRIPE_PRODUCT_TAG
-            or plan not in _PAID_PLANS
-            or obj.get("payment_status") not in _PAID_STATUSES
-            or not session_id
-        ):
-            logger.info("Stripe checkout.session.completed ignored (not a paid session of this product)")
+        ignored_for = [
+            field for field, ok in (
+                ("product", metadata.get("product") == STRIPE_PRODUCT_TAG),
+                ("plan", plan in _PAID_PLANS),
+                ("payment_status", obj.get("payment_status") in _PAID_STATUSES),
+                ("id", bool(session_id)),
+            ) if not ok
+        ]
+        if ignored_for:
+            logger.info("Stripe checkout.session.completed ignored: session=%s failed=%s",
+                        session_id, ",".join(ignored_for))
             return {"received": True}
         email = (
             obj.get("customer_email")

@@ -143,7 +143,7 @@ class ApiKeyManager:
         When stripe_session_id is given it is stored in the entry, in the same
         write; if an entry of the data file already carries it, that entry is
         returned and nothing is written (idempotent Stripe redelivery)."""
-        # Load existing data file, add new key, write back
+        # Read the data file, not the cache: another process may have just written it
         data = {}
         try:
             data = json.loads(self._data_path.read_text())
@@ -641,15 +641,18 @@ def _log_tool_call(tool_name: str, cta_included: bool = False, plan: str = None,
 _REGISTRATION_LOG_PATH = Path(__file__).parent / "data" / "registration_log.jsonl"
 
 
-def _email_hash(email: str) -> str:
-    """Short stable hash of an address, for logs (never log the address itself)."""
+def _email_hash(email: Any) -> Optional[str]:
+    """Short stable hash of an address, for logs (never log the address itself).
+    None for anything but a non-empty string: logging must never raise."""
     import hashlib
+    if not isinstance(email, str) or not email:
+        return None
     return hashlib.sha256(email.lower().strip().encode()).hexdigest()[:16]
 
 
-def _key_prefix(api_key: str) -> Optional[str]:
-    """First 12 characters of a key followed by '...', for logs."""
-    return api_key[:12] + "..." if api_key else None
+def _key_prefix(api_key: Any) -> Optional[str]:
+    """First 12 characters of a key followed by '...', for logs (None if not a non-empty string)."""
+    return api_key[:12] + "..." if isinstance(api_key, str) and api_key else None
 
 
 def _record_registration(email: str, source: str, ip: str, api_key: str,
