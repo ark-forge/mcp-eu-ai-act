@@ -69,6 +69,8 @@ The webhook endpoint is `POST /api/webhook` on your MCP server.
 | `checkout.session.completed` | User completes payment | Activate API key, set `plan` to `pro` or `certified` in `data/api_keys.json` |
 | `customer.subscription.deleted` | Subscription cancelled or payment failed | Deactivate API key, set `plan` back to `free` |
 
+The webhook only creates a key for a `checkout.session.completed` whose session carries `metadata.product=mcp_scanner` (set by `/api/checkout`) and a `metadata.plan` of `pro` or `certified`; any other session on the shared Stripe account is ignored.
+
 Do not add events not in this list — unhandled events will produce 400 errors and Stripe will retry, causing noise.
 
 ## Testing with Stripe CLI
