@@ -5,6 +5,17 @@ All notable changes to the EU AI Act Compliance Scanner MCP Server will be docum
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.41] - 2026-12-07
+
+### Fixed
+- Stripe webhook: paid API keys are created only for paid checkout sessions opened by this server's own `/api/checkout` (tagged `metadata.product`); sessions of other products on the same Stripe account are ignored. Key creation is idempotent per session, including across redeliveries.
+- `/api/checkout` validates the email before calling Stripe.
+- `/api/register` creates free keys only; the plan never comes from the request body.
+- MCP scan history no longer records hardcoded `files_scanned` and `frameworks_detected` values.
+
+### Security
+- Webhook and checkout logs redact API keys and email addresses, and say why an event is rejected or ignored.
+
 ## [2.0.40] - 2026-11-16
 
 ### Security
