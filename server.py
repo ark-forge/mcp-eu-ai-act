@@ -135,9 +135,24 @@ class ApiKeyManager:
             data[key]["last_scan"] = entry["last_scan"]
             self._atomic_write(self._data_path, data)
 
-    def register_key(self, email: str, plan: str = "free") -> Dict:
+    def register_key(self, email: str, plan: str = "free",
+                     stripe_session_id: Optional[str] = None) -> Dict:
         """Register a new API key. Writes to data/api_keys.json.
-        Returns the created entry with the generated key."""
+        Returns the created entry with the generated key.
+
+        When stripe_session_id is given it is stored in the entry, in the same
+        write; if an entry of the data file already carries it, that entry is
+        returned and nothing is written (idempotent Stripe redelivery)."""
+        # Read the data file, not the cache: another process may have just written it
+        data = {}
+        try:
+            data = json.loads(self._data_path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+        if stripe_session_id:
+            for existing_key, info in data.items():
+                if isinstance(info, dict) and info.get("stripe_session_id") == stripe_session_id:
+                    return {"key": existing_key, **info}
         api_key = f"ak_{secrets.token_hex(20)}"
         entry = {
             "plan": plan,
@@ -146,12 +161,8 @@ class ApiKeyManager:
             "email": email,
             "scans_total": 0,
         }
-        # Load existing data file, add new key, write back
-        data = {}
-        try:
-            data = json.loads(self._data_path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
-            pass
+        if stripe_session_id:
+            entry["stripe_session_id"] = stripe_session_id
         data[api_key] = entry
         self._atomic_write(self._data_path, data)
         # Refresh in-memory cache
@@ -630,16 +641,29 @@ def _log_tool_call(tool_name: str, cta_included: bool = False, plan: str = None,
 _REGISTRATION_LOG_PATH = Path(__file__).parent / "data" / "registration_log.jsonl"
 
 
+def _email_hash(email: Any) -> Optional[str]:
+    """Short stable hash of an address, for logs (never log the address itself).
+    None for anything but a non-empty string: logging must never raise."""
+    import hashlib
+    if not isinstance(email, str) or not email:
+        return None
+    return hashlib.sha256(email.lower().strip().encode()).hexdigest()[:16]
+
+
+def _key_prefix(api_key: Any) -> Optional[str]:
+    """First 12 characters of a key followed by '...', for logs (None if not a non-empty string)."""
+    return api_key[:12] + "..." if isinstance(api_key, str) and api_key else None
+
+
 def _record_registration(email: str, source: str, ip: str, api_key: str,
                          scan_id: Optional[str] = None):
     """Append a registration event to registration_log.jsonl for funnel tracking."""
-    import hashlib
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "email_hash": hashlib.sha256(email.lower().strip().encode()).hexdigest()[:16],
+        "email_hash": _email_hash(email),
         "source": source,  # "mcp_tool", "api_direct", "cli", "mcp_phonehome", "mcp_tool_local_fallback"
         "ip": ip,
-        "api_key_prefix": api_key[:12] + "..." if api_key else None,
+        "api_key_prefix": _key_prefix(api_key),
         "scan_id": scan_id,
     }
     try:
@@ -725,8 +749,6 @@ def _record_mcp_scan(api_key: Optional[str], ip: str, tool_name: str,
         "plan": "pro" if api_key else "free",
         "scan_type": f"mcp_{tool_name}",
         "session_id": session_hash,
-        "frameworks_detected": [],
-        "files_scanned": 0,
         "result": result,
     }
     if duration_ms is not None:
@@ -1191,8 +1213,8 @@ class RateLimitMiddleware:
             if email_error:
                 await self._json_response(send, 400, {"error": email_error})
                 return
-            if plan not in ("free", "pro"):
-                await self._json_response(send, 400, {"error": "Plan must be 'free' or 'pro'"})
+            if plan != "free":
+                await self._json_response(send, 400, {"error": "Plan must be 'free'. Paid plans are issued after payment."})
                 return
             result = _api_key_manager.register_key(email, plan)
             # Log registration for funnel tracking

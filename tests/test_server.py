@@ -1881,5 +1881,67 @@ class TestNextActionInclusion:
         self._assert_next_action(result)
 
 
+class TestRegisterEndpointPlans:
+    """The middleware /api/register only ever creates free keys."""
+
+    @pytest.mark.asyncio
+    async def test_register_endpoint_rejects_pro_plan(self, tmp_path, monkeypatch):
+        data_file = tmp_path / "api_keys.json"
+        monkeypatch.setattr(
+            server_module, "_api_key_manager",
+            ApiKeyManager(path=tmp_path / "keys.json", data_path=data_file),
+        )
+        monkeypatch.setattr(server_module, "_REGISTRATION_LOG_PATH", tmp_path / "registration_log.jsonl")
+        responses = []
+
+        async def send(message):
+            responses.append(message)
+
+        mw = RateLimitMiddleware(None)
+        scope = TestRateLimitMiddleware._make_scope(path="/api/register", method="POST")
+        body = json.dumps({"email": "someone@acme-corp.io", "plan": "pro"}).encode()
+        await mw(scope, TestRateLimitMiddleware._make_receive(body), send)
+
+        assert responses[0]["status"] == 400
+        # Effect absent: no key written, nothing logged.
+        assert not data_file.exists()
+        assert not (tmp_path / "registration_log.jsonl").exists()
+
+    @pytest.mark.asyncio
+    async def test_register_endpoint_still_creates_free_key(self, tmp_path, monkeypatch):
+        data_file = tmp_path / "api_keys.json"
+        monkeypatch.setattr(
+            server_module, "_api_key_manager",
+            ApiKeyManager(path=tmp_path / "keys.json", data_path=data_file),
+        )
+        monkeypatch.setattr(server_module, "_REGISTRATION_LOG_PATH", tmp_path / "registration_log.jsonl")
+        responses = []
+
+        async def send(message):
+            responses.append(message)
+
+        mw = RateLimitMiddleware(None)
+        scope = TestRateLimitMiddleware._make_scope(path="/api/register", method="POST")
+        for payload in ({"email": "a@acme-corp.io"}, {"email": "b@acme-corp.io", "plan": "free"}):
+            responses.clear()
+            await mw(scope, TestRateLimitMiddleware._make_receive(json.dumps(payload).encode()), send)
+            assert responses[0]["status"] == 201
+            assert json.loads(responses[1]["body"])["plan"] == "free"
+        assert len(json.loads(data_file.read_text())) == 2
+
+
+class TestMcpScanHistory:
+
+    def test_mcp_scan_history_has_no_hardcoded_counts(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server_module, "_SCAN_HISTORY_PATH", tmp_path / "scan_history.json")
+        monkeypatch.setattr(server_module, "_UNIQUE_CLIENTS_PATH", tmp_path / "unique_clients.json")
+        server_module._record_mcp_scan(None, "203.0.113.7", "scan_project")
+        history = json.loads((tmp_path / "scan_history.json").read_text())
+        assert len(history) == 1
+        assert "files_scanned" not in history[0]
+        assert "frameworks_detected" not in history[0]
+        assert history[0]["scan_type"] == "mcp_scan_project"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -22,6 +22,8 @@ import urllib.parse
 import urllib.request
 import logging
 import os
+import re
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
@@ -61,9 +63,19 @@ _parent = str(Path(__file__).resolve().parent.parent)
 if _parent not in sys.path:
     sys.path.insert(0, _parent)
 
-from server import EUAIActChecker, RISK_CATEGORIES, ACTIONABLE_GUIDANCE, _api_key_manager
+from server import (
+    EUAIActChecker, RISK_CATEGORIES, ACTIONABLE_GUIDANCE, _api_key_manager,
+    _email_hash, _key_prefix,
+)
 
 logger = logging.getLogger(__name__)
+
+# The Stripe account is shared with other products: checkout sessions of this
+# scanner carry this exact metadata.product, and the webhook only acts on it.
+STRIPE_PRODUCT_TAG = "mcp_scanner"
+_PAID_PLANS = ("pro", "certified")
+_PAID_STATUSES = ("paid", "no_payment_required")
+_WEBHOOK_TOLERANCE_SECONDS = 300
 
 # --- Rate limiting config ---
 _PARENT_DIR = Path(__file__).resolve().parent.parent
@@ -310,9 +322,9 @@ async def api_register(request: Request):
     if not email or "@" not in email or "." not in email.split("@")[-1]:
         raise HTTPException(status_code=400, detail={"error": "Valid email required"})
 
-    plan = body.get("plan", "free")
-    if plan not in ("free", "pro"):
-        plan = "free"
+    # Self-service registration only ever creates free keys; paid keys come
+    # from a paid Stripe checkout (see /api/webhook).
+    plan = "free"
 
     result = _api_key_manager.register_key(email, plan)
 
@@ -323,8 +335,8 @@ async def api_register(request: Request):
         with open(reg_log, "a") as f:
             f.write(json.dumps({
                 "ts": datetime.now(timezone.utc).isoformat(),
-                "email": email, "plan": plan, "source": source,
-                "ip": reg_ip, "key": result.get("key", ""),
+                "email_hash": _email_hash(email), "plan": plan, "source": source,
+                "ip": reg_ip, "api_key_prefix": _key_prefix(result.get("key", "")),
             }) + "\n")
     except Exception:
         pass
@@ -373,13 +385,15 @@ async def checkout(request: Request):
         raise HTTPException(status_code=400, detail={"error": "Invalid JSON body"})
 
     plan = body.get("plan", "")
-    email = body.get("email", "")
+    email = body.get("email") or ""
 
     if plan not in ("pro", "certified"):
         raise HTTPException(
             status_code=400,
             detail={"error": f"Invalid plan '{plan}'. Must be 'pro' or 'certified'"},
         )
+    if not isinstance(email, str):
+        raise HTTPException(status_code=400, detail={"error": "email must be a string"})
 
     if plan == "pro":
         price_id = _STRIPE.get('price_pro', '')
@@ -400,6 +414,7 @@ async def checkout(request: Request):
         "line_items[0][price]": price_id,
         "line_items[0][quantity]": "1",
         "subscription_data[trial_period_days]": "14",
+        "metadata[product]": STRIPE_PRODUCT_TAG,
         "metadata[plan]": plan,
         "metadata[email]": email,
     }
@@ -433,7 +448,7 @@ async def checkout(request: Request):
         logger.error("Stripe request failed: %s", e)
         raise HTTPException(status_code=502, detail={"error": "Failed to reach Stripe"})
 
-    logger.info("Stripe checkout session created: %s plan=%s email=%s", session.get("id"), plan, email)
+    logger.info("Stripe checkout session created: %s plan=%s email_hash=%s", session.get("id"), plan, _email_hash(email))
     return {"checkout_url": session.get("url"), "session_id": session.get("id")}
 
 
@@ -472,24 +487,51 @@ async def webhook(request: Request):
     if not hmac.compare_digest(expected, v1_sig):
         raise HTTPException(status_code=400, detail={"error": "Invalid signature"})
 
+    # Replay window, checked after the signature (Stripe re-signs each redelivery)
+    skew = time.time() - int(ts) if re.fullmatch(r"[0-9]{1,15}", ts) else None
+    if skew is None or abs(skew) > _WEBHOOK_TOLERANCE_SECONDS:
+        logger.warning("Stripe webhook rejected: timestamp outside tolerance (skew=%s s)", skew)
+        raise HTTPException(status_code=400, detail={"error": "Timestamp outside tolerance"})
+
     try:
         event = json.loads(raw_body)
     except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail={"error": "Invalid JSON payload"})
+    if not isinstance(event, dict):
         raise HTTPException(status_code=400, detail={"error": "Invalid JSON payload"})
 
     event_type = event.get("type", "")
     logger.info("Stripe webhook received: %s", event_type)
 
     if event_type == "checkout.session.completed":
-        obj = event.get("data", {}).get("object", {})
-        email = obj.get("customer_email") or obj.get("customer_details", {}).get("email", "") or obj.get("metadata", {}).get("email", "")
-        plan = obj.get("metadata", {}).get("plan", "pro")
+        obj = (event.get("data") or {}).get("object") or {}
+        metadata = obj.get("metadata") or {}
+        session_id = obj.get("id")
+        plan = metadata.get("plan")
+        ignored_for = [
+            field for field, ok in (
+                ("product", metadata.get("product") == STRIPE_PRODUCT_TAG),
+                ("plan", plan in _PAID_PLANS),
+                ("payment_status", obj.get("payment_status") in _PAID_STATUSES),
+                ("id", bool(session_id)),
+            ) if not ok
+        ]
+        if ignored_for:
+            logger.info("Stripe checkout.session.completed ignored: session=%s failed=%s",
+                        session_id, ",".join(ignored_for))
+            return {"received": True}
+        email = (
+            obj.get("customer_email")
+            or (obj.get("customer_details") or {}).get("email")
+            or metadata.get("email")
+            or ""
+        )
         if email:
-            entry = _api_key_manager.register_key(email, plan)
+            entry = _api_key_manager.register_key(email, plan, stripe_session_id=session_id)
             logger.info(
-                "Stripe checkout completed — registered key %s for %s plan=%s",
-                entry.get("key"),
-                email,
+                "Stripe checkout completed — key %s for email_hash=%s plan=%s",
+                _key_prefix(entry.get("key", "")),
+                _email_hash(email),
                 plan,
             )
         else:
