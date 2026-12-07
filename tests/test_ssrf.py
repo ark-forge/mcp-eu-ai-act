@@ -192,3 +192,88 @@ class TestScanRepoUrlGate:
         monkeypatch.setattr(subprocess, "run", capture)
         _scan_repo_url("https://github.com/x/y.git")
         assert "--single-branch" in seen["cmd"]
+
+
+class TestCloneIsPinnedToValidatedAddresses:
+    """DNS rebinding (follow-up to GHSA-93f9-v357-x7m7, issue #26).
+
+    The validator and git each resolve the hostname. Unless git is pinned to the
+    addresses the validator checked, DNS can answer the check with a public IP and
+    git's own lookup with 127.0.0.1 or 169.254.169.254.
+    """
+
+    @staticmethod
+    def _resolver(*addrs):
+        def resolve(host, port, *args, **kwargs):
+            out = []
+            for a in addrs:
+                fam = socket.AF_INET6 if ":" in a else socket.AF_INET
+                sockaddr = (a, port, 0, 0) if fam == socket.AF_INET6 else (a, port)
+                out.append((fam, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr))
+            return out
+        return resolve
+
+    @staticmethod
+    def _capture_clone(monkeypatch, module=subprocess):
+        seen = {}
+
+        def capture(cmd, **kwargs):
+            seen["cmd"] = cmd
+            raise subprocess.CalledProcessError(128, "git", stderr="stop here")
+        monkeypatch.setattr(module, "run", capture)
+        return seen
+
+    @staticmethod
+    def _pin_before_clone(cmd):
+        clone_at = cmd.index("clone")
+        pins = [cmd[i + 1] for i in range(clone_at) if cmd[i] == "-c"
+                and cmd[i + 1].startswith("http.curloptResolve=")]
+        return pins
+
+    def test_scan_repo_clone_is_pinned(self, monkeypatch):
+        monkeypatch.setattr(socket, "getaddrinfo", self._resolver("140.82.121.4"))
+        seen = self._capture_clone(monkeypatch)
+        _scan_repo_url("https://github.com/x/y.git")
+        assert self._pin_before_clone(seen["cmd"]) == [
+            "http.curloptResolve=github.com:443:140.82.121.4"
+        ]
+
+    def test_every_address_pinned_ipv6_bracketed(self, monkeypatch):
+        monkeypatch.setattr(socket, "getaddrinfo",
+                            self._resolver("140.82.121.4", "2606:4700::1111", "140.82.121.4"))
+        seen = self._capture_clone(monkeypatch)
+        _scan_repo_url("https://github.com/x/y.git")
+        assert self._pin_before_clone(seen["cmd"]) == [
+            "http.curloptResolve=github.com:443:140.82.121.4,[2606:4700::1111]"
+        ]
+
+    def test_literal_ip_needs_no_pin(self, monkeypatch):
+        monkeypatch.setattr(socket, "getaddrinfo", self._resolver("140.82.121.4"))
+        safe, _, pin = server._validate_and_pin_repo_url("https://140.82.121.4/x/y.git")
+        assert safe and pin == []
+
+    def test_non_ascii_hostname_rejected(self, monkeypatch):
+        """With libidn2, curl looks up the punycode name and would skip a Unicode pin."""
+        monkeypatch.setattr(socket, "getaddrinfo", self._resolver("140.82.121.4"))
+        safe, msg = _validate_repo_url("https://bücher.example/x.git")
+        assert not safe and "ASCII" in msg
+
+    def test_apify_actor_clone_is_pinned(self, monkeypatch):
+        import asyncio
+        import types
+        monkeypatch.setitem(sys.modules, "apify", types.SimpleNamespace(Actor=object()))
+        monkeypatch.delitem(sys.modules, "apify_actor", raising=False)
+        import apify_actor
+
+        monkeypatch.setattr(socket, "getaddrinfo",
+                            self._resolver("140.82.121.4", "2606:4700::1111"))
+        seen = {}
+
+        def capture(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 128, "", "stop here")
+        monkeypatch.setattr(apify_actor.subprocess, "run", capture)
+        asyncio.run(apify_actor.run_compliance_scan("https://github.com/x/y.git"))
+        assert self._pin_before_clone(seen["cmd"]) == [
+            "http.curloptResolve=github.com:443:140.82.121.4,[2606:4700::1111]"
+        ]
