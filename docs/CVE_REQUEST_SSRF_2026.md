@@ -12,7 +12,9 @@
 
 An unauthenticated Server-Side Request Forgery vulnerability existed in the
 `POST /api/v1/scan-repo` endpoint of the EU AI Act Compliance Scanner MCP Server
-(package `eu-ai-act-scanner`, versions < 2.0.39).
+(source checkout running `server.py --http`, from commit 980e749 (2026-06-04) up to
+but not including 68a5b8c (2026-09-01)). No published PyPI, npm or container
+artifact is affected: the endpoint was added after 2.0.38 and fixed in 2.0.39.
 
 The `repo_url` parameter was forwarded to `git clone` after only a trivial
 `startswith("https://")` string check. An attacker could supply a URL whose hostname
@@ -25,14 +27,15 @@ to arbitrary internal hosts on behalf of the attacker.
 
 | Version range | Status |
 |---------------|--------|
-| < 2.0.39 | Vulnerable |
+| main, 980e749 up to 68a5b8c (source checkout only) | Vulnerable |
+| PyPI 2.0.38 and earlier (endpoint absent) | Not affected |
 | ≥ 2.0.39 | Fixed |
 
 ---
 
 ## Technical Details
 
-### Vulnerable Code (< 2.0.39)
+### Vulnerable Code (main, 980e749 up to 68a5b8c)
 
 ```python
 # Insufficient: only checks the scheme prefix as a string
