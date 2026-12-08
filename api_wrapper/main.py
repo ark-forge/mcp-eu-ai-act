@@ -454,6 +454,12 @@ async def checkout(request: Request):
     return {"checkout_url": session.get("url"), "session_id": session.get("id")}
 
 
+def _short_id(value) -> str:
+    """Log form of a Stripe session id: it is a bearer secret (it is enough to
+    obtain the key), so only its first 16 characters are logged."""
+    return f"{str(value)[:16]}…"
+
+
 def _fulfill_checkout_session(session: dict):
     """Create (or find) the API key of a paid checkout session of this scanner.
 
@@ -483,9 +489,7 @@ def _fulfill_checkout_session(session: dict):
     if not email:
         return None, ["email"]
 
-    def _stripe_id(value):
-        if isinstance(value, dict):
-            value = value.get("id")
+    def _stripe_id(value):  # not expanded: Stripe sends the bare id
         return value if isinstance(value, str) and value else None
 
     entry = _api_key_manager.register_key(
@@ -496,7 +500,7 @@ def _fulfill_checkout_session(session: dict):
     )
     return entry, []
 
-
+_NOT_PAID_BODY = {"error": "checkout not found or not paid"}
 _CHECKOUT_SESSION_ID_RE = re.compile(r"^cs_(live|test)_[A-Za-z0-9]{10,200}$")
 _STRIPE_TIMEOUT_SECONDS = 10
 
@@ -524,31 +528,29 @@ def checkout_session_key(session_id: str):
             session = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            logger.info("Checkout delivery: session %s unknown to Stripe", session_id)
+            logger.info("Checkout delivery: session %s unknown to Stripe", _short_id(session_id))
             return JSONResponse(status_code=404, content=_NOT_PAID_BODY)
-        logger.error("Stripe API error %s on session lookup %s", e.code, session_id)
+        logger.error("Stripe API error %s on session lookup %s", e.code, _short_id(session_id))
         raise HTTPException(status_code=502, detail={"error": "Stripe error"})
     except Exception as e:
-        logger.error("Stripe session lookup failed for %s: %s", session_id, type(e).__name__)
+        logger.error("Stripe session lookup failed for %s: %s", _short_id(session_id), type(e).__name__)
         raise HTTPException(status_code=502, detail={"error": "Failed to reach Stripe"})
 
     if not isinstance(session, dict) or session.get("id") != session_id:
         return JSONResponse(status_code=404, content=_NOT_PAID_BODY)
     entry, failed = _fulfill_checkout_session(session)
     if not entry:
-        logger.info("Checkout delivery refused: session=%s failed=%s", session_id, ",".join(failed))
+        logger.info("Checkout delivery refused: session=%s failed=%s", _short_id(session_id), ",".join(failed))
         return JSONResponse(status_code=404, content=_NOT_PAID_BODY)
     if not entry.get("active", True):
         logger.info("Checkout delivery: key %s of session %s is revoked",
-                    _key_prefix(entry.get("key", "")), session_id)
+                    _key_prefix(entry.get("key", "")), _short_id(session_id))
         return JSONResponse(status_code=410, content={"error": "subscription ended"},
                             headers={"Cache-Control": "no-store"})
-    logger.info("Checkout delivery: session=%s key %s", session_id, _key_prefix(entry.get("key", "")))
+    logger.info("Checkout delivery: session=%s key %s", _short_id(session_id),
+                _key_prefix(entry.get("key", "")))
     return JSONResponse(content={"api_key": entry["key"], "plan": entry.get("plan")},
                         headers={"Cache-Control": "no-store"})
-
-
-_NOT_PAID_BODY = {"error": "checkout not found or not paid"}
 
 
 @app.post("/api/webhook")
@@ -610,18 +612,19 @@ async def webhook(request: Request):
                 "Stripe checkout completed — key %s plan=%s session=%s",
                 _key_prefix(entry.get("key", "")),
                 entry.get("plan"),
-                obj.get("id"),
+                _short_id(obj.get("id")),
             )
         elif failed == ["email"]:
             logger.warning("Stripe checkout.session.completed: no email found in event")
         else:
             logger.info("Stripe checkout.session.completed ignored: session=%s failed=%s",
-                        obj.get("id"), ",".join(failed))
+                        _short_id(obj.get("id")), ",".join(failed))
 
     elif event_type == "customer.subscription.deleted":
         obj = (event.get("data") or {}).get("object") or {}
         subscription_id = obj.get("id")
-        revoked = _api_key_manager.revoke_by_subscription(subscription_id) if isinstance(subscription_id, str) else 0
+        revoked = (_api_key_manager.revoke_by_subscription(subscription_id)
+                   if isinstance(subscription_id, str) else 0)
         logger.info("Stripe subscription deleted: subscription=%s keys_revoked=%s", subscription_id, revoked)
 
     return {"received": True}

@@ -1678,5 +1678,7 @@ class TestSessionIdLogging:
             with p1, p2:
                 _post_event(stripe_client, _completed(_stripe_session()))
                 _post_event(stripe_client, _completed(_stripe_session(payment_status="unpaid")))
-        assert _SID not in caplog.text
-        assert _SID[:16] + "…" in caplog.text
+        # the HTTP test client logs the request URL itself: look at the app's records only
+        app_log = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("api_wrapper"))
+        assert _SID[:16] + "…" in app_log
+        assert _SID not in app_log

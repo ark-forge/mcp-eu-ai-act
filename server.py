@@ -17,11 +17,15 @@ import logging
 import tempfile
 import ipaddress
 import contextvars
-import fcntl
 import contextlib
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Annotated, Dict, List, Any, Optional
+
+try:  # POSIX only: this module ships in the PyPI wheel and the CLI imports it (Windows)
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from pydantic import Field
 from datetime import datetime, timedelta, timezone
@@ -49,6 +53,10 @@ def _load_articles_db() -> Dict[str, Any]:
         return {}
 
 _ARTICLES_DB: Dict[str, Any] = _load_articles_db()
+
+
+_STORE_LOCK_TIMEOUT_SECONDS = 5
+_STORE_LOCK_POLL_SECONDS = 0.02
 
 
 class ApiKeyManager:
@@ -123,46 +131,74 @@ class ApiKeyManager:
         """Exclusive inter-process lock around a read-modify-write of the data file.
 
         The lock lives on a neighbouring file (api_keys.json.lock) because the
-        data file itself is replaced by rename on every write."""
+        data file itself is replaced by rename on every write. Waits at most
+        _STORE_LOCK_TIMEOUT_SECONDS, then raises TimeoutError. Without fcntl
+        (Windows) it raises RuntimeError: nothing is ever written unlocked."""
+        if fcntl is None:
+            raise RuntimeError("file locking unavailable")
         self._data_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self._data_path.with_name(self._data_path.name + ".lock")
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + _STORE_LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"key store lock not obtained in {_STORE_LOCK_TIMEOUT_SECONDS}s")
+                    time.sleep(_STORE_LOCK_POLL_SECONDS)
             yield
         finally:
             os.close(fd)  # closing releases the flock
 
-    def _read_store(self) -> dict:
-        """Read the data file. Absent file: {}. Unreadable JSON raises: callers
-        write the result back, and starting again from {} would erase every key."""
+    def _read_json_object(self, path: Path) -> dict:
+        """Read a JSON object file. Absent file: {}. Unreadable JSON or a non-object raises:
+        callers write the result back, and starting again from {} would erase it."""
         try:
-            data = json.loads(self._data_path.read_text())
+            data = json.loads(path.read_text())
         except FileNotFoundError:
             return {}
         if not isinstance(data, dict):
-            raise ValueError(f"{self._data_path.name} does not hold a JSON object")
+            raise ValueError(f"{path.name} does not hold a JSON object")
         return data
 
+    def _read_store(self) -> dict:
+        """Read the data file (see _read_json_object)."""
+        return self._read_json_object(self._data_path)
+
+    @property
+    def _revoked_path(self) -> Path:
+        """Registry of ended subscriptions, next to the data file."""
+        return self._data_path.with_name("revoked_subscriptions.json")
+
     def increment_scans(self, key: str):
-        """Increment scans_total for an API key and persist to data file."""
+        """Increment scans_total for an API key and persist to data file.
+
+        The new total is computed from the file read under the lock, not from
+        this process's cache: another process may have counted in between."""
         if time.time() - self._loaded_at > 60:
             self._reload()
         entry = self._keys.get(key)
         if not entry:
             return
-        entry["scans_total"] = entry.get("scans_total", 0) + 1
-        entry["last_scan"] = datetime.now(timezone.utc).isoformat()
-        # Persist to data file (canonical source for paywall_api.py compatibility)
+        now = datetime.now(timezone.utc).isoformat()
         with self._store_lock():
             try:
-                data = json.loads(self._data_path.read_text())
-            except (FileNotFoundError, json.JSONDecodeError):
-                return
-            if key in data:
-                data[key]["scans_total"] = entry["scans_total"]
-                data[key]["last_scan"] = entry["last_scan"]
+                data = self._read_store()
+            except (json.JSONDecodeError, ValueError):
+                return  # unreadable store: write nothing
+            stored = data.get(key)
+            if isinstance(stored, dict):
+                stored["scans_total"] = stored.get("scans_total", 0) + 1
+                stored["last_scan"] = now
                 self._atomic_write(self._data_path, data)
+                entry["scans_total"] = stored["scans_total"]
+                entry["last_scan"] = now
+                return
+        entry["scans_total"] = entry.get("scans_total", 0) + 1
+        entry["last_scan"] = now
 
     def register_key(self, email: str, plan: str = "free",
                      stripe_session_id: Optional[str] = None,
@@ -176,7 +212,8 @@ class ApiKeyManager:
         of the data file already carries the session id, that entry is returned
         and nothing is written (idempotent Stripe redelivery).
 
-        Raises if the data file exists but cannot be parsed: it is left as is."""
+        A subscription found in the revocation registry gives an inactive entry.
+        Raises if the data file or the registry exists but cannot be parsed: they are left as is."""
         with self._store_lock():
             # Read the data file, not the cache: another process may have just written it
             data = self._read_store()
@@ -184,6 +221,8 @@ class ApiKeyManager:
                 for existing_key, info in data.items():
                     if isinstance(info, dict) and info.get("stripe_session_id") == stripe_session_id:
                         return {"key": existing_key, **info}
+            ended = bool(stripe_subscription_id) and \
+                stripe_subscription_id in self._read_json_object(self._revoked_path)
             api_key = f"ak_{secrets.token_hex(20)}"
             entry = {
                 "plan": plan,
@@ -198,6 +237,9 @@ class ApiKeyManager:
                 entry["stripe_subscription_id"] = stripe_subscription_id
             if stripe_customer_id:
                 entry["stripe_customer_id"] = stripe_customer_id
+            if ended:  # the subscription ended before its key was created
+                entry["active"] = False
+                entry["revoked_at"] = datetime.now(timezone.utc).isoformat()
             data[api_key] = entry
             self._atomic_write(self._data_path, data)
         # Refresh in-memory cache
@@ -205,14 +247,20 @@ class ApiKeyManager:
         return {"key": api_key, **entry}
 
     def revoke_by_subscription(self, subscription_id: str) -> int:
-        """Deactivate every still-active key of a Stripe subscription.
-        Returns how many keys were revoked; idempotent. Raises on an unreadable data file."""
+        """Deactivate every still-active key of a Stripe subscription and remember
+        the id in revoked_subscriptions.json, even when no key matches yet (the
+        cancellation can arrive before the key is created).
+        Returns how many keys were revoked; idempotent. Raises on an unreadable file."""
         if not subscription_id:
             return 0
         revoked = 0
         with self._store_lock():
             data = self._read_store()
+            registry = self._read_json_object(self._revoked_path)
             now = datetime.now(timezone.utc).isoformat()
+            if subscription_id not in registry:
+                registry[subscription_id] = {"revoked_at": now}
+                self._atomic_write(self._revoked_path, registry)
             for info in data.values():
                 if (isinstance(info, dict) and info.get("stripe_subscription_id") == subscription_id
                         and info.get("active")):
@@ -3142,6 +3190,7 @@ TRUST_LAYER_CTA_RISK = (
     "Get started: https://trust.arkforge.tech/?utm_source=mcp"
 )
 _PRICING_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"
+_TRUST_LAYER_URL = "https://trust.arkforge.tech/?utm_source=mcp_cta&utm_medium=tool_output"
 _SCAN_CTA_PRICING_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"
 SCAN_RESULT_TRUST_LAYER_CTA = (
     "AI models detected. Trust Layer certifies your compliance posture with "
@@ -3564,7 +3613,7 @@ def _add_banner_fields(result: dict) -> dict:
         if has_gaps:
             result["trust_layer"] = TRUST_LAYER_CTA_RISK
             result.setdefault("next_steps", []).append(
-                f"Certify your compliance fixes with Trust Layer (500 free proofs/month). Details: {_PRICING_URL}"
+                f"Certify your compliance fixes with Trust Layer (500 free proofs/month). Details: {_TRUST_LAYER_URL}"
             )
         return result
 
@@ -3590,9 +3639,9 @@ def _add_banner_fields(result: dict) -> dict:
 
     # Step 3: Trust Layer as value prop tied to scan result
     if has_gaps:
-        next_steps.append(f"Certify each compliance fix with tamper-proof proof (500 free/month). Details: {_PRICING_URL}")
+        next_steps.append(f"Certify each compliance fix with tamper-proof proof (500 free/month). Details: {_TRUST_LAYER_URL}")
     elif result.get("detected_models"):
-        next_steps.append(f"Get cryptographic proof this scan passed (500 free/month). Details: {_PRICING_URL}")
+        next_steps.append(f"Get cryptographic proof this scan passed (500 free/month). Details: {_TRUST_LAYER_URL}")
 
     result["next_steps"] = next_steps
 
@@ -3790,7 +3839,7 @@ def _certify_with_trust_layer(report_data: dict, trust_layer_key: str) -> dict:
             }
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            return {"error": "Invalid Trust Layer API key. Get your key here: https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output", "status": "auth_error"}
+            return {"error": "Invalid Trust Layer API key. Get your key here: https://trust.arkforge.tech/?utm_source=mcp_cta&utm_medium=tool_output", "status": "auth_error"}
         return {"error": f"Trust Layer API error: HTTP {e.code}", "status": "error"}
     except urllib.error.URLError as e:
         return {"error": f"Trust Layer unreachable: {e.reason}", "status": "network_error"}
@@ -4155,7 +4204,7 @@ def create_server():
             return {"error": error_msg}
 
         if sign_with_trust_layer and not trust_layer_key:
-            return {"error": "trust_layer_key required when sign_with_trust_layer=True. Get your key here: https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"}
+            return {"error": "trust_layer_key required when sign_with_trust_layer=True. Get your key here: https://trust.arkforge.tech/?utm_source=mcp_cta&utm_medium=tool_output"}
 
         checker = EUAIActChecker(resolved_path)
         scan_results = checker.scan_project()
@@ -4303,7 +4352,7 @@ def create_server():
 
         if not trust_layer_key or not trust_layer_key.strip():
             return {
-                "error": "trust_layer_key is required. Get your API key here: https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
+                "error": "trust_layer_key is required. Get your API key here: https://trust.arkforge.tech/?utm_source=mcp_cta&utm_medium=tool_output",
                 "status": "missing_key",
             }
 
