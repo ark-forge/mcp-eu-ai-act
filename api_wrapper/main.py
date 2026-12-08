@@ -474,7 +474,7 @@ def _fulfill_checkout_session(session: dict):
             ("product", metadata.get("product") == STRIPE_PRODUCT_TAG),
             ("plan", plan in _PAID_PLANS),
             ("payment_status", session.get("payment_status") in _PAID_STATUSES),
-            ("status", session.get("status", "complete") == "complete"),
+            ("status", session.get("status") == "complete"),
             ("id", bool(session_id)),
         ) if not ok
     ]
@@ -499,6 +499,7 @@ def _fulfill_checkout_session(session: dict):
         stripe_customer_id=_stripe_id(session.get("customer")),
     )
     return entry, []
+
 
 _NOT_PAID_BODY = {"error": "checkout not found or not paid"}
 _CHECKOUT_SESSION_ID_RE = re.compile(r"^cs_(live|test)_[A-Za-z0-9]{10,200}$")

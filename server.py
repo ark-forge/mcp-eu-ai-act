@@ -277,6 +277,15 @@ class ApiKeyManager:
 _api_key_manager = ApiKeyManager()
 
 
+def _count_scan(api_key: str) -> None:
+    """Count a scan for usage stats. A busy, unreadable or unlockable key store
+    must not fail the scan the customer paid for: log and go on."""
+    try:
+        _api_key_manager.increment_scans(api_key)
+    except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        logger.warning("scan counter not updated: %s", type(exc).__name__)
+
+
 # --- Rate Limiting (Paywall Step 1) ---
 FREE_TIER_DAILY_LIMIT = 10
 
@@ -1407,7 +1416,7 @@ class RateLimitMiddleware:
 
             # Track authenticated scans
             if api_key:
-                _api_key_manager.increment_scans(api_key)
+                _count_scan(api_key)
 
             # URL validation lives in _scan_repo_url: it needs DNS (blocking), and a
             # single gate on the function that clones cannot be walked around.
@@ -1519,7 +1528,7 @@ class RateLimitMiddleware:
                 key_info = _api_key_manager.verify(api_key)
                 if key_info and key_info["plan"] in ("pro", "paid_scan", "marketplace", "certified"):
                     # Track scan for paid user
-                    _api_key_manager.increment_scans(api_key)
+                    _count_scan(api_key)
                     _record_mcp_scan(api_key, ip, tool_name, result="attempt")
                     _current_plan.set(key_info["plan"])
                     _fallback_plan = key_info["plan"]

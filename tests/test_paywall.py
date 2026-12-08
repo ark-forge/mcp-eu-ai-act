@@ -536,6 +536,7 @@ class TestStripeWebhook:
             "data": {
                 "object": {
                     "id": "cs_test_registers_key",
+                    "status": "complete",
                     "payment_status": "paid",
                     "customer_email": "buyer@example.com",
                     "metadata": {"product": "mcp_scanner", "plan": "pro", "email": "buyer@example.com"},
@@ -621,6 +622,7 @@ def _stripe_cfg(**over):
 def _session(**over):
     obj = {
         "id": "cs_test_1",
+        "status": "complete",
         "payment_status": "paid",
         "customer_email": "buyer@example.com",
         "metadata": {"product": "mcp_scanner", "plan": "pro", "email": "buyer@example.com"},
@@ -1226,6 +1228,22 @@ class TestKeyDelivery:
         assert "api_key" not in resp.text
         assert not key_mgr._data_path.exists()
 
+    def test_delivery_refuses_session_without_status(self, stripe_client, key_mgr):
+        session = _stripe_session()
+        del session["status"]
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(session))
+        assert resp.status_code == 404
+        assert not key_mgr._data_path.exists()
+
+    def test_webhook_refuses_session_without_status(self, stripe_client, key_mgr):
+        session = _session()
+        del session["status"]
+        p1, p2 = _in_wrapper(key_mgr)
+        with p1, p2:
+            resp = _post_event(stripe_client, _completed(session))
+        assert resp.status_code == 200
+        assert not key_mgr._data_path.exists()
+
     def test_delivery_accepts_trial_session(self, stripe_client, key_mgr):
         resp = _deliver(stripe_client, key_mgr,
                         _fake_stripe(_stripe_session(payment_status="no_payment_required")))
@@ -1483,6 +1501,46 @@ class TestRevocationBeforeFulfilment:
         assert registry.read_text() == "{not json"
         assert not key_mgr._data_path.exists()
 
+    @pytest.mark.parametrize("content", ["{not json", "[]"], ids=["bad-json", "non-object"])
+    def test_revoke_refuses_unreadable_registry(self, key_mgr, content):
+        key_mgr.register_key("a@example.com", "pro")
+        store_before = key_mgr._data_path.read_bytes()
+        registry = _registry_path(key_mgr)
+        registry.write_text(content)
+        with pytest.raises(ValueError):
+            key_mgr.revoke_by_subscription("sub_1")
+        assert registry.read_text() == content
+        assert key_mgr._data_path.read_bytes() == store_before
+
+    def test_webhook_on_unreadable_registry_is_retryable(self, stripe_client, key_mgr):
+        registry = _registry_path(key_mgr)
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text("{not json")
+        p1, p2 = _in_wrapper(key_mgr)
+        with p1, p2:
+            resp = _post_event(stripe_client, _deleted_event("sub_123"))
+        assert resp.status_code >= 500
+        assert registry.read_text() == "{not json"
+
+    def test_store_lock_refuses_symlink(self, key_mgr, tmp_path):
+        key_mgr._data_path.parent.mkdir(parents=True, exist_ok=True)
+        target = tmp_path / "elsewhere"
+        lock = key_mgr._data_path.with_name(key_mgr._data_path.name + ".lock")
+        lock.symlink_to(target)
+        with pytest.raises(OSError):
+            key_mgr.register_key("a@example.com", "pro")
+        assert not target.exists()
+        assert not key_mgr._data_path.exists()
+
+    def test_scan_counter_failure_does_not_fail_scan(self, monkeypatch, caplog):
+        def busy(key):
+            raise TimeoutError("busy")
+        monkeypatch.setattr(server._api_key_manager, "increment_scans", busy)
+        with caplog.at_level(logging.WARNING):
+            server._count_scan("ak_x")
+        assert "scan counter not updated: TimeoutError" in caplog.text
+        assert "ak_x" not in caplog.text
+
 
 class TestTrustLayerLinks:
 
@@ -1514,11 +1572,13 @@ class TestTrustLayerLinks:
             assert all(u.startswith("https://trust.arkforge.tech/") for u in urls), text
             assert "pricing.html" not in text
 
-        for plan in ("free", "pro"):
+        # pro at 100% gets no Trust Layer step at all; free at 100% gets the
+        # "proof this scan passed" step (models detected, no gaps).
+        for plan, pct in (("free", 40), ("pro", 40), ("free", 100)):
             monkeypatch.setattr(server, "_get_plan", lambda plan=plan: plan)
             monkeypatch.setattr(server, "_get_scan_remaining", lambda: None)
             res = server._add_banner_fields(
-                {"compliance_percentage": 40, "detected_models": {"openai": {}}})
+                {"compliance_percentage": pct, "detected_models": {"openai": {}}})
             steps = [st for st in res["next_steps"] if "500 free" in st]
             assert steps, res["next_steps"]
             for st in steps:
