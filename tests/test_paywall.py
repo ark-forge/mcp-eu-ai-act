@@ -4,18 +4,28 @@ Covers: ApiKeyManager, RateLimiter, _get_header, _extract_api_key, MCPServer leg
 Also covers Stripe checkout and webhook endpoints in api_wrapper/main.py.
 """
 
-import json
-import time
-import hmac
+import contextlib
 import hashlib
+import hmac
+import io
+import json
+import logging
+import multiprocessing
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "api_wrapper"))
 
+import server
 from server import (
     ApiKeyManager,
     RateLimiter,
@@ -645,8 +655,15 @@ def key_mgr(tmp_path):
 
 
 class _FakeStripeResponse:
+    """Body of a fake Stripe reply: the given object, else a checkout-creation answer."""
+
+    def __init__(self, obj=None):
+        if obj is None:
+            obj = {"id": "cs_test_abc123", "url": "https://checkout.stripe.com/pay/x"}
+        self._body = json.dumps(obj).encode()
+
     def read(self):
-        return json.dumps({"id": "cs_test_abc123", "url": "https://checkout.stripe.com/pay/x"}).encode()
+        return self._body
 
     def __enter__(self):
         return self
@@ -1089,11 +1106,6 @@ class TestRegisterFreeKeyPhoneHome:
 # Key delivery, revocation, store locking (lot LIVRAISON)
 # ============================================================
 
-import io
-import logging
-import multiprocessing
-import urllib.error
-
 _SID = "cs_test_a1B2c3D4e5F6g7H8"
 
 
@@ -1112,20 +1124,6 @@ def _stripe_session(**over):
     return obj
 
 
-class _SessionResponse:
-    def __init__(self, obj):
-        self._body = json.dumps(obj).encode()
-
-    def read(self):
-        return self._body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        pass
-
-
 def _fake_stripe(session=None, http_error=None):
     """Fake urllib.request.urlopen; records every request it receives."""
     calls = []
@@ -1136,7 +1134,7 @@ def _fake_stripe(session=None, http_error=None):
             raise urllib.error.HTTPError(
                 req.full_url, http_error, "err", {},
                 io.BytesIO(b'{"error": {"message": "No such checkout.session"}}'))
-        return _SessionResponse(session)
+        return _FakeStripeResponse(session)
 
     fake.calls = calls
     return fake
@@ -1240,7 +1238,7 @@ class TestKeyDelivery:
             _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
         assert resp.headers["cache-control"] == "no-store"
         key = resp.json()["api_key"]
-        assert _SID in caplog.text
+        assert _SID[:16] + "…" in caplog.text
         assert key[:8] in caplog.text
         assert key not in caplog.text
         assert "buyer@example.com" not in caplog.text
@@ -1342,10 +1340,24 @@ class TestKeyStore:
         procs = [ctx.Process(target=_register_many, args=(str(tmp_path), i, 20)) for i in range(3)]
         for p in procs:
             p.start()
-        for p in procs:
-            p.join(timeout=60)
+        try:
+            for p in procs:
+                p.join(timeout=60)
+        finally:
+            for p in procs:
+                _reap(p)
         assert all(p.exitcode == 0 for p in procs)
         assert len(json.loads((data_dir / "api_keys.json").read_text())) == 60
+
+
+def _reap(proc):
+    """Stop a child process that is still alive: terminate, then kill."""
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(5)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(5)
 
 
 def _register_many(root, worker, count):
@@ -1353,3 +1365,318 @@ def _register_many(root, worker, count):
     mgr = ApiKeyManager(path=root / "keys.json", data_path=root / "data" / "api_keys.json")
     for n in range(count):
         mgr.register_key(f"w{worker}-{n}@example.com", "pro")
+
+
+# ============================================================
+# Lot LIVRAISON, corrections after review
+# ============================================================
+
+_REPO_ROOT = Path(__file__).parent.parent
+
+
+def _hold_lock(lock_path, ready, hold_seconds):
+    import fcntl
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    ready.set()
+    time.sleep(hold_seconds)
+
+
+@contextlib.contextmanager
+def _lock_held_by_child(mgr):
+    """A child process holds the store lock of `mgr`; it is killed on exit, whatever happens."""
+    lock_path = mgr._data_path.with_name(mgr._data_path.name + ".lock")
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.Event()
+    proc = ctx.Process(target=_hold_lock, args=(str(lock_path), ready, 60), daemon=True)
+    proc.start()
+    try:
+        assert ready.wait(10), "child never took the lock"
+        yield
+    finally:
+        _reap(proc)
+
+
+def _registry_path(mgr):
+    return mgr._data_path.with_name("revoked_subscriptions.json")
+
+
+def _deleted_event(sub_id):
+    return {"type": "customer.subscription.deleted",
+            "data": {"object": {"id": sub_id, "customer": "cus_123"}}}
+
+
+def _in_wrapper(client_mgr):
+    import api_wrapper.main as main_mod
+    return patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", client_mgr)
+
+
+class TestPortableImport:
+
+    def test_cli_imports_without_fcntl(self, tmp_path):
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "PYTHONPATH": str(_REPO_ROOT)}
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.modules['fcntl']=None; import cli"],
+            cwd=str(_REPO_ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, 9)
+            proc.communicate()
+            raise
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, 9)
+        assert proc.returncode == 0, err.decode()
+
+    def test_store_write_refused_without_fcntl(self, key_mgr, monkeypatch):
+        monkeypatch.setattr(server, "fcntl", None)
+        with pytest.raises(RuntimeError, match="file locking unavailable"):
+            key_mgr.register_key("a@example.com", "pro", stripe_subscription_id="sub_1")
+        assert list(key_mgr._data_path.parent.iterdir()) == []
+
+
+class TestRevocationBeforeFulfilment:
+
+    def test_subscription_deleted_before_fulfilment_key_born_revoked(self, stripe_client, key_mgr):
+        p1, p2 = _in_wrapper(key_mgr)
+        with p1, p2:
+            assert _post_event(stripe_client, _deleted_event("sub_123")).status_code == 200
+            registry = _registry_path(key_mgr)
+            assert "sub_123" in registry.read_text()
+            assert stat.S_IMODE(registry.stat().st_mode) == 0o600
+            assert _post_event(stripe_client, _completed(_stripe_session())).status_code == 200
+        (key, entry), = _keys_in_file(key_mgr._data_path).items()
+        assert entry["active"] is False
+        assert entry["revoked_at"]
+        assert key_mgr.verify(key) is None
+
+    def test_delivery_after_subscription_deleted_is_gone(self, stripe_client, key_mgr):
+        p1, p2 = _in_wrapper(key_mgr)
+        with p1, p2:
+            assert _post_event(stripe_client, _deleted_event("sub_123")).status_code == 200
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+        assert resp.status_code == 410
+        assert "api_key" not in resp.text
+        (key, entry), = _keys_in_file(key_mgr._data_path).items()
+        assert key not in resp.text
+        assert entry["active"] is False
+
+    def test_revocation_of_unknown_subscription_is_remembered(self, key_mgr):
+        assert key_mgr.revoke_by_subscription("sub_1") == 0
+        assert "sub_1" in _registry_path(key_mgr).read_text()
+        assert not key_mgr._data_path.exists()
+
+    def test_register_key_of_other_subscription_stays_active(self, key_mgr):
+        key_mgr.revoke_by_subscription("sub_1")
+        entry = key_mgr.register_key("a@example.com", "pro", stripe_subscription_id="sub_2")
+        assert entry["active"] is True
+        assert "revoked_at" not in entry
+        assert key_mgr.verify(entry["key"]) is not None
+
+    def test_register_key_refuses_unreadable_revocation_registry(self, key_mgr):
+        registry = _registry_path(key_mgr)
+        registry.write_text("{not json")
+        with pytest.raises(json.JSONDecodeError):
+            key_mgr.register_key("a@example.com", "pro", stripe_subscription_id="sub_1")
+        assert registry.read_text() == "{not json"
+        assert not key_mgr._data_path.exists()
+
+
+class TestTrustLayerLinks:
+
+    @staticmethod
+    def _urls(text):
+        return re.findall(r"https?://[^\s\"']+", text)
+
+    def test_trust_layer_key_messages_point_to_trust_layer(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_get_plan", lambda: "certified")
+        monkeypatch.setattr(server, "_resolve_project_path", lambda p: (tmp_path, False, None))
+        tools = server.create_server()._tool_manager._tools
+        absent_annex = tools["generate_annex4_package"].fn(
+            project_path=str(tmp_path), sign_with_trust_layer=True, trust_layer_key="")
+        absent_certify = tools["certify_compliance_report"].fn(report_data="{}", trust_layer_key="")
+
+        def deny(req, *a, **k):
+            raise urllib.error.HTTPError(req.full_url, 401, "denied", {}, io.BytesIO(b"{}"))
+        with patch("urllib.request.urlopen", side_effect=deny):
+            invalid = server._certify_with_trust_layer({"x": 1}, "ak_bad")
+
+        messages = [
+            absent_annex, absent_certify, invalid,
+        ]
+        texts = [json.dumps(m, default=lambda o: getattr(o, "text", str(o))) for m in messages]
+        assert invalid["status"] == "auth_error"
+        for text in texts:
+            urls = self._urls(text)
+            assert urls, text
+            assert all(u.startswith("https://trust.arkforge.tech/") for u in urls), text
+            assert "pricing.html" not in text
+
+        for plan in ("free", "pro"):
+            monkeypatch.setattr(server, "_get_plan", lambda plan=plan: plan)
+            monkeypatch.setattr(server, "_get_scan_remaining", lambda: None)
+            res = server._add_banner_fields(
+                {"compliance_percentage": 40, "detected_models": {"openai": {}}})
+            steps = [st for st in res["next_steps"] if "500 free" in st]
+            assert steps, res["next_steps"]
+            for st in steps:
+                urls = self._urls(st)
+                assert urls and all(u.startswith("https://trust.arkforge.tech/") for u in urls), st
+                assert "pricing.html" not in st
+
+    def test_trust_layer_doc_key_link_points_to_trust_layer(self):
+        doc = (_REPO_ROOT / "docs" / "TRUST_LAYER_INTEGRATION.md").read_text()
+        section = doc.split("Getting an API Key", 1)[1].split("\n## ", 1)[0]
+        assert "https://trust.arkforge.tech/" in section
+        assert "pricing.html" not in section
+
+
+class TestStoreLockTimeout:
+
+    def test_store_lock_times_out_without_writing(self, key_mgr, monkeypatch):
+        key_mgr.register_key("a@example.com", "pro", stripe_subscription_id="sub_1")
+        before = key_mgr._data_path.read_bytes()
+        monkeypatch.setattr(server, "_STORE_LOCK_TIMEOUT_SECONDS", 0.3)
+        with _lock_held_by_child(key_mgr):
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                key_mgr.register_key("b@example.com", "pro", stripe_subscription_id="sub_2")
+            assert time.monotonic() - start < 3
+        assert key_mgr._data_path.read_bytes() == before
+
+    def test_increment_scans_holds_store_lock(self, key_mgr, monkeypatch):
+        key = key_mgr.register_key("a@example.com", "pro")["key"]
+        before = key_mgr._data_path.read_bytes()
+        monkeypatch.setattr(server, "_STORE_LOCK_TIMEOUT_SECONDS", 0.3)
+        with _lock_held_by_child(key_mgr):
+            with pytest.raises(TimeoutError):
+                key_mgr.increment_scans(key)
+        assert key_mgr._data_path.read_bytes() == before
+
+    def test_revoke_holds_store_lock(self, key_mgr, monkeypatch):
+        key_mgr.register_key("a@example.com", "pro", stripe_subscription_id="sub_1")
+        before = key_mgr._data_path.read_bytes()
+        monkeypatch.setattr(server, "_STORE_LOCK_TIMEOUT_SECONDS", 0.3)
+        with _lock_held_by_child(key_mgr):
+            with pytest.raises(TimeoutError):
+                key_mgr.revoke_by_subscription("sub_1")
+        assert key_mgr._data_path.read_bytes() == before
+        assert not _registry_path(key_mgr).exists()
+
+
+def _increment_many(root, key, count):
+    mgr = ApiKeyManager(path=root / "keys.json", data_path=root / "data" / "api_keys.json")
+    for _ in range(count):
+        mgr.increment_scans(key)
+
+
+def _revoke_later(root, sub_id):
+    mgr = ApiKeyManager(path=root / "keys.json", data_path=root / "data" / "api_keys.json")
+    time.sleep(0.05)
+    mgr.revoke_by_subscription(sub_id)
+
+
+class TestStoreGuards:
+
+    def test_increment_scans_rereads_store_under_lock(self, tmp_path):
+        data = tmp_path / "data"
+        data.mkdir()
+        first = ApiKeyManager(path=tmp_path / "keys.json", data_path=data / "api_keys.json")
+        key = first.register_key("a@example.com", "pro")["key"]
+        second = ApiKeyManager(path=tmp_path / "keys.json", data_path=data / "api_keys.json")
+        first.increment_scans(key)
+        second.increment_scans(key)  # its cache still says 0
+        assert _keys_in_file(data / "api_keys.json")[key]["scans_total"] == 2
+
+    def test_concurrent_increment_register_revoke_lose_nothing(self, tmp_path):
+        data = tmp_path / "data"
+        data.mkdir()
+        seed = ApiKeyManager(path=tmp_path / "keys.json", data_path=data / "api_keys.json")
+        counted = seed.register_key("c@example.com", "pro")["key"]
+        doomed = seed.register_key("d@example.com", "pro", stripe_subscription_id="sub_doomed")["key"]
+        ctx = multiprocessing.get_context("fork")
+        procs = [
+            ctx.Process(target=_increment_many, args=(tmp_path, counted, 25)),
+            ctx.Process(target=_increment_many, args=(tmp_path, counted, 25)),
+            ctx.Process(target=_register_many, args=(str(tmp_path), 7, 15)),
+            ctx.Process(target=_revoke_later, args=(tmp_path, "sub_doomed")),
+        ]
+        for p in procs:
+            p.start()
+        try:
+            for p in procs:
+                p.join(timeout=60)
+        finally:
+            for p in procs:
+                _reap(p)
+        assert all(p.exitcode == 0 for p in procs)
+        final = _keys_in_file(data / "api_keys.json")
+        assert len(final) == 2 + 15
+        assert final[counted]["scans_total"] == 50
+        assert final[doomed]["active"] is False
+        assert "sub_doomed" in _registry_path(seed).read_text()
+
+    def test_register_key_refuses_non_object_store(self, key_mgr):
+        key_mgr._data_path.write_text("[]")
+        with pytest.raises(ValueError):
+            key_mgr.register_key("a@example.com", "pro")
+        assert key_mgr._data_path.read_text() == "[]"
+
+    def test_delivery_refuses_session_with_other_id(self, stripe_client, key_mgr):
+        other = _stripe_session(id="cs_test_Zz9Yy8Xx7Ww6Vv5U")
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(other))
+        assert resp.status_code == 404
+        assert "api_key" not in resp.text
+        assert list(key_mgr._data_path.parent.iterdir()) == []
+
+    @pytest.mark.parametrize("obj", [{}, {"id": None}], ids=["no-id", "null-id"])
+    def test_subscription_deleted_without_id_revokes_nothing(self, stripe_client, key_mgr, obj):
+        key = key_mgr.register_key("a@example.com", "pro")["key"]  # no subscription id
+        before = key_mgr._data_path.read_bytes()
+        p1, p2 = _in_wrapper(key_mgr)
+        with p1, p2:
+            event = {"type": "customer.subscription.deleted", "data": {"object": obj}}
+            assert _post_event(stripe_client, event).status_code == 200
+        assert key_mgr.verify(key) is not None
+        assert key_mgr._data_path.read_bytes() == before
+        assert not _registry_path(key_mgr).exists()
+
+    @pytest.mark.parametrize("sub_id", ["", None])
+    def test_revoke_by_subscription_without_id_revokes_nothing(self, key_mgr, sub_id):
+        key = key_mgr.register_key("a@example.com", "pro")["key"]
+        before = key_mgr._data_path.read_bytes()
+        assert key_mgr.revoke_by_subscription(sub_id) == 0
+        assert key_mgr._data_path.read_bytes() == before
+        assert not _registry_path(key_mgr).exists()
+        assert key_mgr.verify(key) is not None
+
+    @pytest.mark.parametrize("event_type", ["checkout.session.completed", "customer.subscription.deleted"])
+    def test_webhook_on_corrupt_store_is_retryable(self, stripe_client, key_mgr, event_type):
+        key_mgr._data_path.write_text("{not json")
+        if event_type == "checkout.session.completed":
+            event = _completed(_stripe_session())
+        else:
+            event = _deleted_event("sub_123")
+        p1, p2 = _in_wrapper(key_mgr)
+        with p1, p2:
+            resp = _post_event(stripe_client, event)
+        assert resp.status_code >= 500
+        assert key_mgr._data_path.read_text() == "{not json"
+        assert not _registry_path(key_mgr).exists()
+
+
+class TestSessionIdLogging:
+
+    def test_delivery_logs_only_session_id_prefix(self, stripe_client, key_mgr, caplog):
+        p1, p2 = _in_wrapper(key_mgr)
+        with caplog.at_level(logging.DEBUG):
+            _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+            _deliver(stripe_client, key_mgr, _fake_stripe(http_error=404))
+            _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session(status="open")))
+            with p1, p2:
+                _post_event(stripe_client, _completed(_stripe_session()))
+                _post_event(stripe_client, _completed(_stripe_session(payment_status="unpaid")))
+        assert _SID not in caplog.text
+        assert _SID[:16] + "…" in caplog.text
