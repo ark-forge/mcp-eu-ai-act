@@ -66,10 +66,12 @@ The webhook endpoint is `POST /api/webhook` on your MCP server.
 
 | Event | Trigger | Action Required |
 |-------|---------|-----------------|
-| `checkout.session.completed` | User completes payment | Activate API key, set `plan` to `pro` or `certified` in `data/api_keys.json` |
-| `customer.subscription.deleted` | Subscription cancelled or payment failed | Deactivate API key, set `plan` back to `free` |
+| `checkout.session.completed` | User completes payment | Create the API key with `plan` set to `pro` or `certified` in `data/api_keys.json` |
+| `customer.subscription.deleted` | Subscription cancelled or payment failed | Deactivate the API key (`active: false`, `revoked_at`; `plan` is left unchanged) and record the subscription id in `data/revoked_subscriptions.json` |
 
-The webhook only creates a key for a `checkout.session.completed` whose session carries `metadata.product=mcp_scanner` (set by `/api/checkout`), a `metadata.plan` of `pro` or `certified`, and a `payment_status` of `paid` or `no_payment_required` (trial); any other session on the shared Stripe account is ignored.
+The webhook only creates a key for a `checkout.session.completed` whose session carries `metadata.product=mcp_scanner` (set by `/api/checkout`), a `metadata.plan` of `pro` or `certified`, and a `payment_status` of `paid` or `no_payment_required` (trial), and a `status` of `complete`; any other session on the shared Stripe account is ignored.
+
+`GET /api/checkout/session/{session_id}` (called by the success page with the id Stripe puts in `success_url`) re-reads the session at Stripe and returns the key through the same idempotent function as the webhook, so the key is the same whichever comes first. On `customer.subscription.deleted` the keys created for that subscription are deactivated (`active: false`, `revoked_at`), and the delivery route then answers 410. The subscription id is also kept in `data/revoked_subscriptions.json` (next to `api_keys.json`, written under the same lock), so a cancellation received before the key exists makes the key be created already inactive (webhook replay or delivery route). The other service process sees a revocation when it reloads its key cache, within 60 s.
 
 Do not add events not in this list — unhandled events will produce 400 errors and Stripe will retry, causing noise.
 

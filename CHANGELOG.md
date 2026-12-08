@@ -5,6 +5,20 @@ All notable changes to the EU AI Act Compliance Scanner MCP Server will be docum
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.42] - 2026-12-08
+
+### Added
+- `GET /api/checkout/session/{session_id}` delivers the API key of a paid checkout: it re-reads the session at Stripe and fulfils it through the same idempotent function as the webhook, so the key is the same whichever of the two comes first. Responses carry `Cache-Control: no-store`; a revoked key answers 410.
+- Keys created from a checkout store the Stripe subscription and customer ids.
+
+### Changed
+- `customer.subscription.deleted` now revokes the keys of that subscription (`active: false`, `revoked_at`); before, a key outlived the cancellation.
+- Checkout `success_url` returns to the scanner site with `session_id={CHECKOUT_SESSION_ID}`; `cancel_url` returns to its pricing page. Scanner links in the CLI, server, API, READMEs and docs point to `mcp.arkforge.tech`; the Trust Layer link points to `trust.arkforge.tech`.
+- The unused `TRIAL_URL` constant is removed from `cli.py`.
+
+### Fixed
+- Writes to `data/api_keys.json` by the two service processes are serialised with a file lock, and an unreadable key file is no longer replaced by an empty one (the write raises instead).
+
 ## [2.0.41] - 2026-12-07
 
 ### Fixed
