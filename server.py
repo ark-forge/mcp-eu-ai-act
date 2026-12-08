@@ -1091,37 +1091,65 @@ def _validate_repo_url(repo_url: str) -> tuple:
     URL turns this endpoint into an SSRF probe against everything the server can
     reach. Returns (is_safe, error_message).
     """
+    safe, reason, _pin = _validate_and_pin_repo_url(repo_url)
+    return safe, reason
+
+
+def _validate_and_pin_repo_url(repo_url: str) -> tuple:
+    """Validate repo_url and return the git config that pins it to the checked IPs.
+
+    git resolves the hostname again on its own, so without a pin an attacker who
+    controls DNS can answer our check with a public IP and git's lookup with an
+    internal one (DNS rebinding). http.curloptResolve (git >= 2.37) seeds curl's
+    DNS cache with exactly the addresses validated here, so git never resolves.
+    Returns (is_safe, error_message, git_config_args).
+    """
     try:
         parts = urlsplit(repo_url)
     except ValueError:
-        return False, "repo_url is not a valid URL"
+        return False, "repo_url is not a valid URL", []
 
     if parts.scheme != "https":
-        return False, "repo_url must be an HTTPS URL"
+        return False, "repo_url must be an HTTPS URL", []
     if parts.username or parts.password:
-        return False, "repo_url must not embed credentials"
+        return False, "repo_url must not embed credentials", []
 
     host = parts.hostname
     if not host:
-        return False, "repo_url must contain a hostname"
+        return False, "repo_url must contain a hostname", []
+    if not host.isascii():
+        # libcurl built with libidn2 converts this to punycode before its DNS-cache
+        # lookup, so a pin keyed on the Unicode name would be skipped silently.
+        return False, "repo_url hostname must be ASCII (use the xn-- punycode form)", []
     try:
         port = parts.port
     except ValueError:
-        return False, "repo_url has an invalid port"
+        return False, "repo_url has an invalid port", []
     if port is not None and port not in _ALLOWED_REPO_PORTS:
-        return False, "repo_url must use the default HTTPS port"
+        return False, "repo_url must use the default HTTPS port", []
 
     # A literal IP skips DNS but must pass the same test.
     try:
         infos = socket.getaddrinfo(host, port or 443, proto=socket.IPPROTO_TCP)
     except (socket.gaierror, UnicodeError, OSError):
-        return False, "repo_url hostname could not be resolved"
+        return False, "repo_url hostname could not be resolved", []
     if not infos:
-        return False, "repo_url hostname could not be resolved"
+        return False, "repo_url hostname could not be resolved", []
+    addrs = []
     for info in infos:
-        if not _is_public_address(info[4][0]):
-            return False, "repo_url must resolve to a public internet address"
-    return True, ""
+        addr = info[4][0]
+        if not _is_public_address(addr):
+            return False, "repo_url must resolve to a public internet address", []
+        if addr not in addrs:
+            addrs.append(addr)
+
+    try:
+        ipaddress.ip_address(host)
+        return True, "", []  # literal IP: git does no DNS lookup, nothing to pin
+    except ValueError:
+        pass
+    pinned = ",".join(f"[{a}]" if ":" in a else a for a in addrs)
+    return True, "", ["-c", f"http.curloptResolve={host}:{port or 443}:{pinned}"]
 
 
 _MAX_CLONE_BYTES = 512 * 1024 * 1024  # 512 MB — abort scan if clone exceeds this
@@ -1147,7 +1175,7 @@ def _scan_repo_url(repo_url: str) -> tuple:
     import subprocess
     import shutil
 
-    safe, reason = _validate_repo_url(repo_url)
+    safe, reason, pin = _validate_and_pin_repo_url(repo_url)
     if not safe:
         return 400, {"error": reason}
 
@@ -1158,7 +1186,7 @@ def _scan_repo_url(repo_url: str) -> tuple:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
     try:
         subprocess.run(
-            ["git", "-c", "http.followRedirects=false", "clone",
+            ["git", *pin, "-c", "http.followRedirects=false", "clone",
              "--depth", "1", "--single-branch", repo_url, clone_dir],
             check=True, capture_output=True, text=True, timeout=60, env=env,
         )
