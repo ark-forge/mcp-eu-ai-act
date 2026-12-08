@@ -463,39 +463,30 @@ class TestStripeCheckout:
         assert data["checkout_url"] == fake_session["url"]
         assert data["session_id"] == fake_session["id"]
 
-    def test_checkout_return_urls_land_on_a_page_that_reads_them(self, stripe_client):
-        """success_url and cancel_url must both point at scanner-pro.html?checkout=...
-
-        That page reads ?checkout= and renders the confirmation (and fires the
-        scanner_pro_checkout_success analytics event). The previous success_url,
-        scanner-pro-success.html, reads ?session_id= — which the checkout session
-        never passes, so its support reference rendered as null. Nothing pinned
-        these URLs, so the fix lived only in the production working copy and any
-        git reset silently reverted the paid funnel.
-        """
+    def _checkout_params(self, stripe_client):
         import api_wrapper.main as main_mod
         import urllib.parse
         captured = {}
 
-        class FakeResponse:
-            def read(self):
-                return json.dumps({"id": "cs_test_abc123", "url": "https://checkout.stripe.com/pay/x"}).encode()
-            def __enter__(self):
-                return self
-            def __exit__(self, *a):
-                pass
-
         def capture(req, *a, **k):
             captured.update(urllib.parse.parse_qs(req.data.decode()))
-            return FakeResponse()
+            return _FakeStripeResponse()
 
         with patch.object(main_mod, "_STRIPE", {"secret_key": "sk_test_fake", "webhook_secret": "whsec_x", "price_pro": "price_pro_abc", "price_certified": "price_cert_abc"}), \
              patch("urllib.request.urlopen", side_effect=capture):
             resp = stripe_client.post("/api/checkout", json={"plan": "pro", "email": "user@example.com"})
-
         assert resp.status_code == 200
-        assert captured["success_url"] == ["https://arkforge.tech/en/scanner-pro.html?checkout=success"]
-        assert captured["cancel_url"] == ["https://arkforge.tech/en/scanner-pro.html?checkout=cancelled"]
+        return captured
+
+    def test_checkout_success_url_carries_session_placeholder(self, stripe_client):
+        """Stripe substitutes {CHECKOUT_SESSION_ID}; the success page needs it to fetch the key."""
+        captured = self._checkout_params(stripe_client)
+        assert captured["success_url"] == [
+            "https://mcp.arkforge.tech/en/mcp-success.html?session_id={CHECKOUT_SESSION_ID}"]
+
+    def test_checkout_cancel_url_on_scanner_domain(self, stripe_client):
+        captured = self._checkout_params(stripe_client)
+        assert captured["cancel_url"] == ["https://mcp.arkforge.tech/en/pricing.html?checkout=cancelled"]
 
 
 class TestStripeWebhook:
@@ -1092,3 +1083,273 @@ class TestRegisterFreeKeyPhoneHome:
 
         assert result["registered"] is True
         assert result["api_key"].startswith("ak_")
+
+
+# ============================================================
+# Key delivery, revocation, store locking (lot LIVRAISON)
+# ============================================================
+
+import io
+import logging
+import multiprocessing
+import urllib.error
+
+_SID = "cs_test_a1B2c3D4e5F6g7H8"
+
+
+def _stripe_session(**over):
+    obj = {
+        "id": _SID,
+        "object": "checkout.session",
+        "status": "complete",
+        "payment_status": "paid",
+        "customer_email": "buyer@example.com",
+        "subscription": "sub_123",
+        "customer": "cus_123",
+        "metadata": {"product": "mcp_scanner", "plan": "pro", "email": "buyer@example.com"},
+    }
+    obj.update(over)
+    return obj
+
+
+class _SessionResponse:
+    def __init__(self, obj):
+        self._body = json.dumps(obj).encode()
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+
+def _fake_stripe(session=None, http_error=None):
+    """Fake urllib.request.urlopen; records every request it receives."""
+    calls = []
+
+    def fake(req, *a, **k):
+        calls.append(req)
+        if http_error is not None:
+            raise urllib.error.HTTPError(
+                req.full_url, http_error, "err", {},
+                io.BytesIO(b'{"error": {"message": "No such checkout.session"}}'))
+        return _SessionResponse(session)
+
+    fake.calls = calls
+    return fake
+
+
+def _deliver(client, key_mgr, fake, session_id=_SID):
+    import api_wrapper.main as main_mod
+    with patch.object(main_mod, "_STRIPE", _stripe_cfg()), \
+         patch.object(main_mod, "_api_key_manager", key_mgr), \
+         patch("urllib.request.urlopen", side_effect=fake):
+        return client.get(f"/api/checkout/session/{session_id}")
+
+
+class TestKeyDelivery:
+
+    @pytest.mark.parametrize("bad_id", [
+        "abc", "cs_prod_abcdefghijk", "cs_test_short", "cs_test_" + "a" * 201,
+        "cs_test_abc%2e%2e%2fxxxxxxxx", "sub_test_abcdefghijkl", "cs_test_abcdefghij-k",
+    ])
+    def test_delivery_rejects_malformed_session_id(self, stripe_client, key_mgr, bad_id):
+        fake = _fake_stripe(_stripe_session())
+        resp = _deliver(stripe_client, key_mgr, fake, bad_id)
+        assert resp.status_code == 400
+        assert fake.calls == []
+        assert not key_mgr._data_path.exists()
+
+    def test_delivery_without_stripe_config_is_503(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        fake = _fake_stripe(_stripe_session())
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg(secret_key=None)), \
+             patch.object(main_mod, "_api_key_manager", key_mgr), \
+             patch("urllib.request.urlopen", side_effect=fake):
+            resp = stripe_client.get(f"/api/checkout/session/{_SID}")
+        assert resp.status_code == 503
+        assert fake.calls == []
+
+    def test_delivery_returns_key_for_paid_scanner_session(self, stripe_client, key_mgr):
+        fake = _fake_stripe(_stripe_session())
+        resp = _deliver(stripe_client, key_mgr, fake)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["plan"] == "pro"
+        assert body["api_key"].startswith("ak_")
+        assert fake.calls[0].full_url == f"https://api.stripe.com/v1/checkout/sessions/{_SID}"
+        assert key_mgr.verify(body["api_key"]) is not None
+
+        again = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+        assert again.status_code == 200
+        assert again.json()["api_key"] == body["api_key"]
+        assert list(_keys_in_file(key_mgr._data_path)) == [body["api_key"]]
+
+    def test_delivery_stores_subscription_and_customer(self, stripe_client, key_mgr):
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+        entry = _keys_in_file(key_mgr._data_path)[resp.json()["api_key"]]
+        assert entry["stripe_session_id"] == _SID
+        assert entry["stripe_subscription_id"] == "sub_123"
+        assert entry["stripe_customer_id"] == "cus_123"
+
+    def test_delivery_after_webhook_returns_webhook_key(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            assert _post_event(stripe_client, _completed(_stripe_session())).status_code == 200
+        keys = list(_keys_in_file(key_mgr._data_path))
+        assert len(keys) == 1
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+        assert resp.status_code == 200
+        assert resp.json()["api_key"] == keys[0]
+        assert list(_keys_in_file(key_mgr._data_path)) == keys
+
+    def test_webhook_after_delivery_keeps_delivered_key(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        delivered = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session())).json()["api_key"]
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            assert _post_event(stripe_client, _completed(_stripe_session())).status_code == 200
+        assert list(_keys_in_file(key_mgr._data_path)) == [delivered]
+
+    @pytest.mark.parametrize("over", [
+        pytest.param({"metadata": {"product": "other", "plan": "pro"}}, id="other-product"),
+        pytest.param({"metadata": {"plan": "pro"}}, id="no-product"),
+        pytest.param({"metadata": {"product": "mcp_scanner", "plan": "free"}}, id="free-plan"),
+        pytest.param({"payment_status": "unpaid"}, id="unpaid"),
+        pytest.param({"status": "open"}, id="open"),
+        pytest.param({"status": "expired"}, id="expired"),
+    ])
+    def test_delivery_refuses_other_product_unpaid_or_open_session(self, stripe_client, key_mgr, over):
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session(**over)))
+        assert resp.status_code == 404
+        assert resp.json() == {"error": "checkout not found or not paid"}
+        assert "api_key" not in resp.text
+        assert not key_mgr._data_path.exists()
+
+    def test_delivery_accepts_trial_session(self, stripe_client, key_mgr):
+        resp = _deliver(stripe_client, key_mgr,
+                        _fake_stripe(_stripe_session(payment_status="no_payment_required")))
+        assert resp.status_code == 200
+        assert resp.json()["api_key"].startswith("ak_")
+
+    def test_delivery_sets_no_store_and_logs_no_key(self, stripe_client, key_mgr, caplog):
+        with caplog.at_level(logging.DEBUG):
+            resp = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+            _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+        assert resp.headers["cache-control"] == "no-store"
+        key = resp.json()["api_key"]
+        assert _SID in caplog.text
+        assert key[:8] in caplog.text
+        assert key not in caplog.text
+        assert "buyer@example.com" not in caplog.text
+
+    def test_delivery_of_revoked_key_is_gone(self, stripe_client, key_mgr):
+        key = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session())).json()["api_key"]
+        assert key_mgr.revoke_by_subscription("sub_123") == 1
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(_stripe_session()))
+        assert resp.status_code == 410
+        assert key not in resp.text
+        assert "api_key" not in resp.text
+
+    def test_stripe_404_on_delivery_is_404(self, stripe_client, key_mgr):
+        fake = _fake_stripe(http_error=404)
+        resp = _deliver(stripe_client, key_mgr, fake)
+        assert resp.status_code == 404
+        assert len(fake.calls) == 1  # the route reached Stripe, it is not a missing route
+        assert not key_mgr._data_path.exists()
+
+    def test_stripe_error_on_delivery_is_502(self, stripe_client, key_mgr):
+        resp = _deliver(stripe_client, key_mgr, _fake_stripe(http_error=500))
+        assert resp.status_code == 502
+        assert not key_mgr._data_path.exists()
+
+
+class TestSubscriptionRevocation:
+
+    def _deleted(self, sub_id):
+        return {"type": "customer.subscription.deleted",
+                "data": {"object": {"id": sub_id, "customer": "cus_123"}}}
+
+    def test_subscription_deleted_revokes_scanner_key(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        key = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_test_1",
+                                   stripe_subscription_id="sub_123")["key"]
+        assert key_mgr.verify(key) is not None
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            assert _post_event(stripe_client, self._deleted("sub_123")).status_code == 200
+        assert key_mgr.verify(key) is None
+        entry = _keys_in_file(key_mgr._data_path)[key]
+        assert entry["active"] is False
+        assert entry["revoked_at"].endswith("+00:00")
+
+    def test_subscription_deleted_is_idempotent(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        key = key_mgr.register_key("a@example.com", "pro", stripe_subscription_id="sub_123")["key"]
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            _post_event(stripe_client, self._deleted("sub_123"))
+            first = _keys_in_file(key_mgr._data_path)[key]["revoked_at"]
+            assert _post_event(stripe_client, self._deleted("sub_123")).status_code == 200
+        assert _keys_in_file(key_mgr._data_path)[key]["revoked_at"] == first
+        assert key_mgr.revoke_by_subscription("sub_123") == 0
+
+    def test_subscription_deleted_leaves_other_keys(self, stripe_client, key_mgr):
+        import api_wrapper.main as main_mod
+        other = key_mgr.register_key("b@example.com", "pro", stripe_subscription_id="sub_other")["key"]
+        legacy = key_mgr.register_key("c@example.com", "pro")["key"]
+        with patch.object(main_mod, "_STRIPE", _stripe_cfg()), patch.object(main_mod, "_api_key_manager", key_mgr):
+            assert _post_event(stripe_client, self._deleted("sub_123")).status_code == 200
+        assert key_mgr.verify(other) is not None
+        assert key_mgr.verify(legacy) is not None
+        assert "revoked_at" not in _keys_in_file(key_mgr._data_path)[other]
+
+
+class TestKeyStore:
+
+    def test_register_key_stores_subscription_and_customer(self, key_mgr):
+        entry = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_test_1",
+                                     stripe_subscription_id="sub_1", stripe_customer_id="cus_1")
+        stored = _keys_in_file(key_mgr._data_path)[entry["key"]]
+        assert stored["stripe_subscription_id"] == "sub_1"
+        assert stored["stripe_customer_id"] == "cus_1"
+        # idempotent on the session: same entry, no second key
+        again = key_mgr.register_key("a@example.com", "pro", stripe_session_id="cs_test_1",
+                                     stripe_subscription_id="sub_1", stripe_customer_id="cus_1")
+        assert again["key"] == entry["key"]
+        assert len(_keys_in_file(key_mgr._data_path)) == 1
+
+    def test_register_key_refuses_to_overwrite_corrupt_store(self, key_mgr):
+        key_mgr._data_path.write_text("{not json")
+        with pytest.raises(json.JSONDecodeError):
+            key_mgr.register_key("a@example.com", "pro")
+        assert key_mgr._data_path.read_text() == "{not json"
+
+    def test_revoke_refuses_to_overwrite_corrupt_store(self, key_mgr):
+        key_mgr._data_path.write_text("{not json")
+        with pytest.raises(json.JSONDecodeError):
+            key_mgr.revoke_by_subscription("sub_1")
+        assert key_mgr._data_path.read_text() == "{not json"
+
+    def test_revoke_with_missing_store_revokes_nothing(self, key_mgr):
+        assert key_mgr.revoke_by_subscription("sub_1") == 0
+        assert not key_mgr._data_path.exists()
+
+    def test_concurrent_register_keeps_all_keys(self, tmp_path):
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        ctx = multiprocessing.get_context("fork")
+        procs = [ctx.Process(target=_register_many, args=(str(tmp_path), i, 20)) for i in range(3)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=60)
+        assert all(p.exitcode == 0 for p in procs)
+        assert len(json.loads((data_dir / "api_keys.json").read_text())) == 60
+
+
+def _register_many(root, worker, count):
+    root = Path(root)
+    mgr = ApiKeyManager(path=root / "keys.json", data_path=root / "data" / "api_keys.json")
+    for n in range(count):
+        mgr.register_key(f"w{worker}-{n}@example.com", "pro")
