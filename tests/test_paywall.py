@@ -1532,13 +1532,14 @@ class TestRevocationBeforeFulfilment:
         assert not target.exists()
         assert not key_mgr._data_path.exists()
 
-    def test_scan_counter_failure_does_not_fail_scan(self, monkeypatch, caplog):
-        def busy(key):
-            raise TimeoutError("busy")
-        monkeypatch.setattr(server._api_key_manager, "increment_scans", busy)
+    @pytest.mark.parametrize("exc", [TimeoutError, RuntimeError, PermissionError, TypeError])
+    def test_scan_counter_failure_does_not_fail_scan(self, monkeypatch, caplog, exc):
+        def broken(key):
+            raise exc("x")
+        monkeypatch.setattr(server._api_key_manager, "increment_scans", broken)
         with caplog.at_level(logging.WARNING):
             server._count_scan("ak_x")
-        assert "scan counter not updated: TimeoutError" in caplog.text
+        assert f"scan counter not updated: {exc.__name__}" in caplog.text
         assert "ak_x" not in caplog.text
 
 
