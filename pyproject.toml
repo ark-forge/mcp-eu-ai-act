@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "eu-ai-act-scanner"
-version = "2.0.41"
+version = "2.0.42"
 description = "Run `eu-ai-act-scanner` before your next deploy — finds every EU AI Act + GDPR gap in your AI project. Detects 22 AI frameworks, returns pass/fail per article with fix instructions. Zero config, free. Also available as MCP server for Claude/Cursor."
 readme = "README.md"
 license = "MIT"
@@ -29,7 +29,7 @@ keywords = [
 Homepage = "https://github.com/ark-forge/mcp-eu-ai-act"
 Repository = "https://github.com/ark-forge/mcp-eu-ai-act"
 Documentation = "https://mcp.arkforge.tech/fr/mcp-eu-ai-act.html?utm_source=pypi"
-Pricing = "https://arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=pypi_sidebar&utm_campaign=mcp_euaiact"
+Pricing = "https://mcp.arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=pypi_sidebar&utm_campaign=mcp_euaiact"
 
 [project.scripts]
 eu-ai-act-scanner = "cli:main"

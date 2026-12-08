@@ -1154,7 +1154,7 @@ class TestKeyDelivery:
 
     @pytest.mark.parametrize("bad_id", [
         "abc", "cs_prod_abcdefghijk", "cs_test_short", "cs_test_" + "a" * 201,
-        "cs_test_abc%2e%2e%2fxxxxxxxx", "sub_test_abcdefghijkl", "cs_test_abcdefghij-k",
+        "cs_test_abc..xxxxxxxxx", "sub_test_abcdefghijkl", "cs_test_abcdefghij-k",
     ])
     def test_delivery_rejects_malformed_session_id(self, stripe_client, key_mgr, bad_id):
         fake = _fake_stripe(_stripe_session())

@@ -24,7 +24,7 @@ keywords = [
 Homepage = "https://github.com/ark-forge/mcp-eu-ai-act"
 Repository = "https://github.com/ark-forge/mcp-eu-ai-act"
 "PyPI (main package)" = "https://pypi.org/project/eu-ai-act-scanner/"
-Pricing = "https://arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=pypi_sidebar&utm_campaign=mcp_euaiact"
+Pricing = "https://mcp.arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=pypi_sidebar&utm_campaign=mcp_euaiact"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_eu_ai_act"]

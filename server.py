@@ -17,6 +17,8 @@ import logging
 import tempfile
 import ipaddress
 import contextvars
+import fcntl
+import contextlib
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Annotated, Dict, List, Any, Optional
@@ -116,6 +118,32 @@ class ApiKeyManager:
                 pass
             raise
 
+    @contextlib.contextmanager
+    def _store_lock(self):
+        """Exclusive inter-process lock around a read-modify-write of the data file.
+
+        The lock lives on a neighbouring file (api_keys.json.lock) because the
+        data file itself is replaced by rename on every write."""
+        self._data_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self._data_path.with_name(self._data_path.name + ".lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # closing releases the flock
+
+    def _read_store(self) -> dict:
+        """Read the data file. Absent file: {}. Unreadable JSON raises: callers
+        write the result back, and starting again from {} would erase every key."""
+        try:
+            data = json.loads(self._data_path.read_text())
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError(f"{self._data_path.name} does not hold a JSON object")
+        return data
+
     def increment_scans(self, key: str):
         """Increment scans_total for an API key and persist to data file."""
         if time.time() - self._loaded_at > 60:
@@ -126,48 +154,76 @@ class ApiKeyManager:
         entry["scans_total"] = entry.get("scans_total", 0) + 1
         entry["last_scan"] = datetime.now(timezone.utc).isoformat()
         # Persist to data file (canonical source for paywall_api.py compatibility)
-        try:
-            data = json.loads(self._data_path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
-            data = {}
-        if key in data:
-            data[key]["scans_total"] = entry["scans_total"]
-            data[key]["last_scan"] = entry["last_scan"]
-            self._atomic_write(self._data_path, data)
+        with self._store_lock():
+            try:
+                data = json.loads(self._data_path.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                return
+            if key in data:
+                data[key]["scans_total"] = entry["scans_total"]
+                data[key]["last_scan"] = entry["last_scan"]
+                self._atomic_write(self._data_path, data)
 
     def register_key(self, email: str, plan: str = "free",
-                     stripe_session_id: Optional[str] = None) -> Dict:
+                     stripe_session_id: Optional[str] = None,
+                     stripe_subscription_id: Optional[str] = None,
+                     stripe_customer_id: Optional[str] = None) -> Dict:
         """Register a new API key. Writes to data/api_keys.json.
         Returns the created entry with the generated key.
 
         When stripe_session_id is given it is stored in the entry, in the same
-        write; if an entry of the data file already carries it, that entry is
-        returned and nothing is written (idempotent Stripe redelivery)."""
-        # Read the data file, not the cache: another process may have just written it
-        data = {}
-        try:
-            data = json.loads(self._data_path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
-            pass
-        if stripe_session_id:
-            for existing_key, info in data.items():
-                if isinstance(info, dict) and info.get("stripe_session_id") == stripe_session_id:
-                    return {"key": existing_key, **info}
-        api_key = f"ak_{secrets.token_hex(20)}"
-        entry = {
-            "plan": plan,
-            "active": True,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "email": email,
-            "scans_total": 0,
-        }
-        if stripe_session_id:
-            entry["stripe_session_id"] = stripe_session_id
-        data[api_key] = entry
-        self._atomic_write(self._data_path, data)
+        write (so are the optional subscription and customer ids); if an entry
+        of the data file already carries the session id, that entry is returned
+        and nothing is written (idempotent Stripe redelivery).
+
+        Raises if the data file exists but cannot be parsed: it is left as is."""
+        with self._store_lock():
+            # Read the data file, not the cache: another process may have just written it
+            data = self._read_store()
+            if stripe_session_id:
+                for existing_key, info in data.items():
+                    if isinstance(info, dict) and info.get("stripe_session_id") == stripe_session_id:
+                        return {"key": existing_key, **info}
+            api_key = f"ak_{secrets.token_hex(20)}"
+            entry = {
+                "plan": plan,
+                "active": True,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "email": email,
+                "scans_total": 0,
+            }
+            if stripe_session_id:
+                entry["stripe_session_id"] = stripe_session_id
+            if stripe_subscription_id:
+                entry["stripe_subscription_id"] = stripe_subscription_id
+            if stripe_customer_id:
+                entry["stripe_customer_id"] = stripe_customer_id
+            data[api_key] = entry
+            self._atomic_write(self._data_path, data)
         # Refresh in-memory cache
         self._reload()
         return {"key": api_key, **entry}
+
+    def revoke_by_subscription(self, subscription_id: str) -> int:
+        """Deactivate every still-active key of a Stripe subscription.
+        Returns how many keys were revoked; idempotent. Raises on an unreadable data file."""
+        if not subscription_id:
+            return 0
+        revoked = 0
+        with self._store_lock():
+            data = self._read_store()
+            now = datetime.now(timezone.utc).isoformat()
+            for info in data.values():
+                if (isinstance(info, dict) and info.get("stripe_subscription_id") == subscription_id
+                        and info.get("active")):
+                    info["active"] = False
+                    info["revoked_at"] = now
+                    revoked += 1
+            if revoked:
+                self._atomic_write(self._data_path, data)
+        if revoked:
+            self._reload()
+        return revoked
 
 
 _api_key_manager = ApiKeyManager()
@@ -708,8 +764,8 @@ def _require_plan(min_plan: str, tool_name: str) -> Optional[dict]:
             f"{info['teaser']}"
         ),
         "how_to_unlock": "Add your API key via the X-Api-Key header when connecting to the MCP server.",
-        "upgrade_url": "https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
-        "get_key": "https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
+        "upgrade_url": "https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
+        "get_key": "https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
     }
 
 # --- Scan history logging (shared with paywall_api.py) ---
@@ -1485,7 +1541,7 @@ class RateLimitMiddleware:
                     "jsonrpc": "2.0",
                     "error": {
                         "code": -32000,
-                        "message": "Free tier limit reached (10 scans/day). Pro: unlimited scans at 29 EUR/mo. Upgrade: https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
+                        "message": "Free tier limit reached (10 scans/day). Pro: unlimited scans at 29 EUR/mo. Upgrade: https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
                     },
                     "id": request_id,
                 }, extra_headers=rl_headers)
@@ -3079,14 +3135,14 @@ FREE_TIER_BANNER = (
 )
 TRUST_LAYER_CTA = (
     "Certify your AI compliance with cryptographic proof (500 free proofs/month).\n"
-    "Get started: https://arkforge.tech/trust?utm_source=mcp"
+    "Get started: https://trust.arkforge.tech/?utm_source=mcp"
 )
 TRUST_LAYER_CTA_RISK = (
     "Your system has compliance gaps. Certify each fix with tamper-proof, timestamped proof (500 free/month).\n"
-    "Get started: https://arkforge.tech/trust?utm_source=mcp"
+    "Get started: https://trust.arkforge.tech/?utm_source=mcp"
 )
-_PRICING_URL = "https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"
-_SCAN_CTA_PRICING_URL = "https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"
+_PRICING_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"
+_SCAN_CTA_PRICING_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"
 SCAN_RESULT_TRUST_LAYER_CTA = (
     "AI models detected. Trust Layer certifies your compliance posture with "
     "tamper-proof, timestamped, third-party-verifiable proof.\n"
@@ -3399,7 +3455,7 @@ def _format_text_result(result: dict) -> str:
             lines.append(f"\nEU AI Act enforcement deadline: {days} days remaining ({exec_sum.get('deadline', '?')}).")
 
     # --- In-product pricing CTA (pain language, non-intrusive) ---
-    _in_product_cta_url = "https://arkforge.tech/en/pricing.html?utm_source=scanner&utm_medium=report_cta&utm_campaign=in_product"
+    _in_product_cta_url = "https://mcp.arkforge.tech/en/pricing.html?utm_source=scanner&utm_medium=report_cta&utm_campaign=in_product"
     failing_checks = [k for k, v in result.get("compliance_status", {}).items() if isinstance(v, dict) and v.get("status") == "FAIL"] if isinstance(result.get("compliance_status"), dict) else []
     if failing_checks:
         lines.append(f"\nAuditors will ask for proof you fixed these {len(failing_checks)} gaps. Get audit-ready PDF reports with remediation tracking → {_in_product_cta_url}")
@@ -3734,7 +3790,7 @@ def _certify_with_trust_layer(report_data: dict, trust_layer_key: str) -> dict:
             }
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            return {"error": "Invalid Trust Layer API key. Get your key here: https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output", "status": "auth_error"}
+            return {"error": "Invalid Trust Layer API key. Get your key here: https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output", "status": "auth_error"}
         return {"error": f"Trust Layer API error: HTTP {e.code}", "status": "error"}
     except urllib.error.URLError as e:
         return {"error": f"Trust Layer unreachable: {e.reason}", "status": "network_error"}
@@ -4099,7 +4155,7 @@ def create_server():
             return {"error": error_msg}
 
         if sign_with_trust_layer and not trust_layer_key:
-            return {"error": "trust_layer_key required when sign_with_trust_layer=True. Get your key here: https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"}
+            return {"error": "trust_layer_key required when sign_with_trust_layer=True. Get your key here: https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output"}
 
         checker = EUAIActChecker(resolved_path)
         scan_results = checker.scan_project()
@@ -4247,7 +4303,7 @@ def create_server():
 
         if not trust_layer_key or not trust_layer_key.strip():
             return {
-                "error": "trust_layer_key is required. Get your API key here: https://arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
+                "error": "trust_layer_key is required. Get your API key here: https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_cta&utm_medium=tool_output",
                 "status": "missing_key",
             }
 

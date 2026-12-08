@@ -56,6 +56,7 @@ def _load_stripe_config() -> dict:
 _STRIPE = _load_stripe_config()
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 # Add parent dir to path so we can import server.py
@@ -302,8 +303,8 @@ def scan(req: ScanRequest, request: Request):
             meta={
                 "risk_category_used": req.risk_category,
                 "filename": safe_name,
-                "pricing": "https://arkforge.tech/en/pricing.html?utm_source=rapidapi",
-                "trust_layer": "https://arkforge.tech/trust?utm_source=rapidapi",
+                "pricing": "https://mcp.arkforge.tech/en/pricing.html?utm_source=rapidapi",
+                "trust_layer": "https://trust.arkforge.tech/?utm_source=rapidapi",
             },
         )
     finally:
@@ -409,8 +410,9 @@ async def checkout(request: Request):
     params = {
         "payment_method_types[0]": "card",
         "mode": "subscription",
-        "success_url": "https://arkforge.tech/en/scanner-pro.html?checkout=success",
-        "cancel_url": "https://arkforge.tech/en/scanner-pro.html?checkout=cancelled",
+        # Stripe substitutes {CHECKOUT_SESSION_ID}; the success page uses it to fetch the key
+        "success_url": "https://mcp.arkforge.tech/en/mcp-success.html?session_id={CHECKOUT_SESSION_ID}",
+        "cancel_url": "https://mcp.arkforge.tech/en/pricing.html?checkout=cancelled",
         "line_items[0][price]": price_id,
         "line_items[0][quantity]": "1",
         "subscription_data[trial_period_days]": "14",
@@ -450,6 +452,103 @@ async def checkout(request: Request):
 
     logger.info("Stripe checkout session created: %s plan=%s email_hash=%s", session.get("id"), plan, _email_hash(email))
     return {"checkout_url": session.get("url"), "session_id": session.get("id")}
+
+
+def _fulfill_checkout_session(session: dict):
+    """Create (or find) the API key of a paid checkout session of this scanner.
+
+    Single fulfilment path, called by the webhook and by the delivery route.
+    Idempotent on the session id. Returns (entry, failed): the key entry and
+    [] on success, or None and the list of failed checks."""
+    metadata = session.get("metadata") or {}
+    session_id = session.get("id")
+    plan = metadata.get("plan")
+    failed = [
+        field for field, ok in (
+            ("product", metadata.get("product") == STRIPE_PRODUCT_TAG),
+            ("plan", plan in _PAID_PLANS),
+            ("payment_status", session.get("payment_status") in _PAID_STATUSES),
+            ("status", session.get("status", "complete") == "complete"),
+            ("id", bool(session_id)),
+        ) if not ok
+    ]
+    if failed:
+        return None, failed
+    email = (
+        session.get("customer_email")
+        or (session.get("customer_details") or {}).get("email")
+        or metadata.get("email")
+        or ""
+    )
+    if not email:
+        return None, ["email"]
+
+    def _stripe_id(value):
+        if isinstance(value, dict):
+            value = value.get("id")
+        return value if isinstance(value, str) and value else None
+
+    entry = _api_key_manager.register_key(
+        email, plan,
+        stripe_session_id=session_id,
+        stripe_subscription_id=_stripe_id(session.get("subscription")),
+        stripe_customer_id=_stripe_id(session.get("customer")),
+    )
+    return entry, []
+
+
+_CHECKOUT_SESSION_ID_RE = re.compile(r"^cs_(live|test)_[A-Za-z0-9]{10,200}$")
+_STRIPE_TIMEOUT_SECONDS = 10
+
+
+@app.get("/api/checkout/session/{session_id}")
+def checkout_session_key(session_id: str):
+    """Deliver the API key of a paid checkout (the success page calls this).
+
+    Re-reads the session at Stripe and fulfils it through the same function as
+    the webhook, so whichever comes first, there is one key per session."""
+    if not _CHECKOUT_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(status_code=400, detail={"error": "Invalid session id"})
+    stripe_secret = _STRIPE.get('secret_key')
+    if not stripe_secret:
+        raise HTTPException(status_code=503, detail={"error": "Stripe not configured"})
+
+    credentials = base64.b64encode(f"{stripe_secret}:".encode()).decode()
+    req = urllib.request.Request(
+        f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
+        headers={"Authorization": f"Basic {credentials}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_STRIPE_TIMEOUT_SECONDS) as resp:
+            session = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            logger.info("Checkout delivery: session %s unknown to Stripe", session_id)
+            return JSONResponse(status_code=404, content=_NOT_PAID_BODY)
+        logger.error("Stripe API error %s on session lookup %s", e.code, session_id)
+        raise HTTPException(status_code=502, detail={"error": "Stripe error"})
+    except Exception as e:
+        logger.error("Stripe session lookup failed for %s: %s", session_id, type(e).__name__)
+        raise HTTPException(status_code=502, detail={"error": "Failed to reach Stripe"})
+
+    if not isinstance(session, dict) or session.get("id") != session_id:
+        return JSONResponse(status_code=404, content=_NOT_PAID_BODY)
+    entry, failed = _fulfill_checkout_session(session)
+    if not entry:
+        logger.info("Checkout delivery refused: session=%s failed=%s", session_id, ",".join(failed))
+        return JSONResponse(status_code=404, content=_NOT_PAID_BODY)
+    if not entry.get("active", True):
+        logger.info("Checkout delivery: key %s of session %s is revoked",
+                    _key_prefix(entry.get("key", "")), session_id)
+        return JSONResponse(status_code=410, content={"error": "subscription ended"},
+                            headers={"Cache-Control": "no-store"})
+    logger.info("Checkout delivery: session=%s key %s", session_id, _key_prefix(entry.get("key", "")))
+    return JSONResponse(content={"api_key": entry["key"], "plan": entry.get("plan")},
+                        headers={"Cache-Control": "no-store"})
+
+
+_NOT_PAID_BODY = {"error": "checkout not found or not paid"}
 
 
 @app.post("/api/webhook")
@@ -505,42 +604,25 @@ async def webhook(request: Request):
 
     if event_type == "checkout.session.completed":
         obj = (event.get("data") or {}).get("object") or {}
-        metadata = obj.get("metadata") or {}
-        session_id = obj.get("id")
-        plan = metadata.get("plan")
-        ignored_for = [
-            field for field, ok in (
-                ("product", metadata.get("product") == STRIPE_PRODUCT_TAG),
-                ("plan", plan in _PAID_PLANS),
-                ("payment_status", obj.get("payment_status") in _PAID_STATUSES),
-                ("id", bool(session_id)),
-            ) if not ok
-        ]
-        if ignored_for:
-            logger.info("Stripe checkout.session.completed ignored: session=%s failed=%s",
-                        session_id, ",".join(ignored_for))
-            return {"received": True}
-        email = (
-            obj.get("customer_email")
-            or (obj.get("customer_details") or {}).get("email")
-            or metadata.get("email")
-            or ""
-        )
-        if email:
-            entry = _api_key_manager.register_key(email, plan, stripe_session_id=session_id)
+        entry, failed = _fulfill_checkout_session(obj)
+        if entry:
             logger.info(
-                "Stripe checkout completed — key %s for email_hash=%s plan=%s",
+                "Stripe checkout completed — key %s plan=%s session=%s",
                 _key_prefix(entry.get("key", "")),
-                _email_hash(email),
-                plan,
+                entry.get("plan"),
+                obj.get("id"),
             )
-        else:
+        elif failed == ["email"]:
             logger.warning("Stripe checkout.session.completed: no email found in event")
+        else:
+            logger.info("Stripe checkout.session.completed ignored: session=%s failed=%s",
+                        obj.get("id"), ",".join(failed))
 
     elif event_type == "customer.subscription.deleted":
-        obj = event.get("data", {}).get("object", {})
-        customer_id = obj.get("customer", "unknown")
-        logger.info("Stripe subscription deleted for customer: %s", customer_id)
+        obj = (event.get("data") or {}).get("object") or {}
+        subscription_id = obj.get("id")
+        revoked = _api_key_manager.revoke_by_subscription(subscription_id) if isinstance(subscription_id, str) else 0
+        logger.info("Stripe subscription deleted: subscription=%s keys_revoked=%s", subscription_id, revoked)
 
     return {"received": True}
 
@@ -631,7 +713,7 @@ _AUTHORIZE_HTML = """<!DOCTYPE html>
     <input type="hidden" name="scope" value="{scope}">
     <label for="api_key">API Key <span style="color:#6b6b88;font-weight:400;text-transform:none">(optional — leave blank for free tier)</span></label>
     <input type="text" id="api_key" name="api_key" placeholder="ak_..." autocomplete="off" spellcheck="false">
-    <p class="hint">No key? <a href="https://arkforge.tech/en/pricing.html?utm_source=mcp_oauth&utm_medium=web" target="_blank">Get one here</a> for unlimited scans + roadmap + Annex IV.</p>
+    <p class="hint">No key? <a href="https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_oauth&utm_medium=web" target="_blank">Get one here</a> for unlimited scans + roadmap + Annex IV.</p>
     {error_block}
     <button type="submit" class="btn">Connect &rarr;</button>
   </form>
@@ -689,7 +771,7 @@ async def oauth_authorize_post(request: Request):
     if api_key:
         info = _api_key_manager.verify(api_key)
         if not info:
-            error_block = '<p class="error">Invalid API key. Leave blank for free tier or <a href="https://arkforge.tech/en/pricing.html?utm_source=mcp_oauth&utm_medium=web" style="color:#c41a1a" target="_blank">get a valid key</a>.</p>'
+            error_block = '<p class="error">Invalid API key. Leave blank for free tier or <a href="https://mcp.arkforge.tech/en/pricing.html?utm_source=mcp_oauth&utm_medium=web" style="color:#c41a1a" target="_blank">get a valid key</a>.</p>'
             html = _AUTHORIZE_HTML.format(
                 response_type=body.get("response_type", "code"),
                 client_id=body.get("client_id", ""),

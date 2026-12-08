@@ -71,6 +71,8 @@ The webhook endpoint is `POST /api/webhook` on your MCP server.
 
 The webhook only creates a key for a `checkout.session.completed` whose session carries `metadata.product=mcp_scanner` (set by `/api/checkout`), a `metadata.plan` of `pro` or `certified`, and a `payment_status` of `paid` or `no_payment_required` (trial); any other session on the shared Stripe account is ignored.
 
+`GET /api/checkout/session/{session_id}` (called by the success page with the id Stripe puts in `success_url`) re-reads the session at Stripe and returns the key through the same idempotent function as the webhook, so the key is the same whichever comes first. On `customer.subscription.deleted` the keys created for that subscription are deactivated (`active: false`, `revoked_at`), and the delivery route then answers 410.
+
 Do not add events not in this list — unhandled events will produce 400 errors and Stripe will retry, causing noise.
 
 ## Testing with Stripe CLI
