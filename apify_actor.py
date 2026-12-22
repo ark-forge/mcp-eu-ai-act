@@ -37,11 +37,11 @@ async def run_compliance_scan(repo_url: str, risk_category: str = "limited") -> 
     """Run the EU AI Act compliance scanner on a GitHub repo."""
     # Validate repo URL to prevent SSRF (CWE-918)
     try:
-        from server import _validate_repo_url
+        from server import _validate_and_pin_repo_url
     except ImportError:
         return {"error": "Cannot load URL validator"}
 
-    safe, reason = _validate_repo_url(repo_url)
+    safe, reason, pin = _validate_and_pin_repo_url(repo_url)
     if not safe:
         return {"error": f"Invalid repo URL: {reason}"}
 
@@ -49,7 +49,7 @@ async def run_compliance_scan(repo_url: str, risk_category: str = "limited") -> 
     with tempfile.TemporaryDirectory() as tmpdir:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
         result = subprocess.run(
-            ["git", "-c", "http.followRedirects=false", "clone", "--depth=1", repo_url, tmpdir],
+            ["git", *pin, "-c", "http.followRedirects=false", "clone", "--depth=1", repo_url, tmpdir],
             capture_output=True,
             text=True,
             timeout=60,
