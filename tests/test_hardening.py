@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import server
 from server import ApiKeyManager
 
 STUB_VAULT = '''
@@ -63,6 +64,38 @@ def test_api_keys_file_is_group_readable_after_write(tmp_path):
         assert stat.S_IMODE(data_file.stat().st_mode) == 0o660
     finally:
         os.umask(old)
+
+
+def test_lock_and_registry_are_shared_with_the_group(tmp_path):
+    """The MCP and the API run as two users of one group: a 0600 lock left by one
+    would make every key creation, revocation and scan count of the other fail."""
+    old = os.umask(0o077)
+    try:
+        mgr = _manager(tmp_path)
+        mgr.revoke_by_subscription("sub_1")
+        lock = tmp_path / "data" / "api_keys.json.lock"
+        registry = tmp_path / "data" / "revoked_subscriptions.json"
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o660
+        assert stat.S_IMODE(registry.stat().st_mode) == 0o660
+        lock.chmod(0o600)  # left by a version that created it closed
+        mgr.revoke_by_subscription("sub_2")
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o660
+    finally:
+        os.umask(old)
+
+
+def test_lock_owned_by_the_sibling_user_is_usable(tmp_path, monkeypatch):
+    mgr = _manager(tmp_path)
+    mgr.register_key("a@example.com")
+    real_uid = os.geteuid()
+    monkeypatch.setattr(server.os, "geteuid", lambda: real_uid + 1)
+
+    def refuse(fd, mode):
+        if os.readlink(f"/proc/self/fd/{fd}").endswith(".lock"):
+            raise PermissionError("not the owner")
+
+    monkeypatch.setattr(server.os, "fchmod", refuse)
+    assert mgr.register_key("b@example.com")["active"] is True
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")

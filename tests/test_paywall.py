@@ -1463,7 +1463,7 @@ class TestRevocationBeforeFulfilment:
             assert _post_event(stripe_client, _deleted_event("sub_123")).status_code == 200
             registry = _registry_path(key_mgr)
             assert "sub_123" in registry.read_text()
-            assert stat.S_IMODE(registry.stat().st_mode) == 0o600
+            assert stat.S_IMODE(registry.stat().st_mode) == 0o660  # shared by the two services through the group
             assert _post_event(stripe_client, _completed(_stripe_session())).status_code == 200
         (key, entry), = _keys_in_file(key_mgr._data_path).items()
         assert entry["active"] is False
