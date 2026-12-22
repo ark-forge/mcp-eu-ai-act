@@ -47,11 +47,10 @@ def _resolve_version() -> str:
 
 __version__ = _resolve_version()
 
-PRICING_URL = "https://arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=cli"
-CHECKOUT_URL = "https://arkforge.tech/en/scanner-pro.html?utm_source=pypi&utm_medium=cli&utm_campaign=upgrade"
-UPGRADE_CTA_URL = "https://arkforge.tech/en/scanner-pro.html?utm_source=pypi&utm_medium=cli&utm_campaign=free_to_pro"
-TRIAL_URL = "https://trust.arkforge.tech/trial?utm_source=pypi_mcp&utm_medium=cli_postscan"
-POST_SCAN_CTA_URL = "https://arkforge.tech/en/pricing.html?utm_source=cli_scan&utm_medium=terminal&utm_campaign=eu_ai_act"
+PRICING_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=cli"
+CHECKOUT_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=cli&utm_campaign=upgrade"
+UPGRADE_CTA_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=pypi&utm_medium=cli&utm_campaign=free_to_pro"
+POST_SCAN_CTA_URL = "https://mcp.arkforge.tech/en/pricing.html?utm_source=cli_scan&utm_medium=terminal&utm_campaign=eu_ai_act"
 REGISTER_API = "https://mcp.arkforge.tech/api/register"
 VERIFY_KEY_API = "https://mcp.arkforge.tech/api/verify-key"
 
@@ -471,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         1 for v in compliance.get("compliance_status", {}).values() if not v
     )
 
-    in_product_cta = "https://arkforge.tech/en/pricing.html?utm_source=scanner&utm_medium=cli_report&utm_campaign=in_product"
+    in_product_cta = "https://mcp.arkforge.tech/en/pricing.html?utm_source=scanner&utm_medium=cli_report&utm_campaign=in_product"
     if failing_count > 0:
         print(f"\n  Auditors will ask for proof you fixed these {failing_count} gaps.")
         print(f"  Get audit-ready PDF reports with remediation tracking → {in_product_cta}")

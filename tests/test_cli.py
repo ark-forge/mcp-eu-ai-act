@@ -198,3 +198,12 @@ class TestTelemetry:
             last = json.loads(lines[-1])
             assert last["tool"] == "cli_scan"
             assert last["source"] == "cli"
+
+
+def test_cli_constants_point_to_no_arkforge_en_page():
+    """The main site no longer sells the scanner: no cli.py URL constant may target arkforge.tech/en/."""
+    import cli
+    urls = {k: v for k, v in vars(cli).items() if k.isupper() and isinstance(v, str) and "://" in v}
+    assert urls
+    assert [k for k, v in urls.items() if "//arkforge.tech/en/" in v] == []
+    assert not hasattr(cli, "TRIAL_URL")
