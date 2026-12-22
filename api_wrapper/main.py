@@ -39,6 +39,13 @@ def _stripe_from_section(s: dict) -> dict:
     }
 
 
+class _VaultContractError(RuntimeError):
+    """The vault module no longer has the names used to load it and to wipe it."""
+
+    def __init__(self):
+        super().__init__('Stripe config: vault module contract changed; refusing to start')
+
+
 def _load_stripe_config(vault_parent: Optional[str] = None) -> dict:
     """Load Stripe config from the vault, falling back to environment variables.
 
@@ -63,10 +70,16 @@ def _load_stripe_config(vault_parent: Optional[str] = None) -> dict:
             sys.path.insert(0, vault_parent)
         from automation import vault as _vault_mod
         if from_creds:
+            # Wiping relies on private names: a renamed one would silently keep the whole vault in memory.
+            if not (hasattr(_vault_mod, 'VAULT_FILE')
+                    and all(hasattr(_vault_mod.vault, name) for name in ('_data', '_fernet'))):
+                raise _VaultContractError()
             _vault_mod.VAULT_FILE = creds / 'vault.json.enc'
             os.environ['VAULT_MASTER_KEY'] = (creds / 'vault_key').read_text().strip()
         try:
             s = dict(_vault_mod.vault.get_section('stripe') or {})
+            if from_creds and _vault_mod.vault._data is None:
+                raise _VaultContractError()  # decrypted, but cached somewhere we would not wipe
         finally:
             if from_creds:
                 # Keep nothing of the decrypted vault or the master key.
@@ -74,6 +87,8 @@ def _load_stripe_config(vault_parent: Optional[str] = None) -> dict:
                 _vault_mod.vault._data = None
                 _vault_mod.vault._fernet = None
         cfg = _stripe_from_section(s)
+    except _VaultContractError:
+        raise
     except Exception as e:
         if from_creds:
             raise RuntimeError(

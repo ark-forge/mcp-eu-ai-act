@@ -14,6 +14,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import server
 from server import ApiKeyManager
 
+# Stand-in for the private `automation/vault.py` module (not in this public repository). The names it relies on
+# (VAULT_FILE read at load time, VAULT_MASTER_KEY, the `vault` singleton with `_data` and `_fernet`, get_section)
+# were checked against the production module at commit 39c18bd753 on 2026-12-22. `_load_stripe_config` refuses to
+# start if the real module stops matching (see test_changed_vault_module_contract_fails_closed).
 STUB_VAULT = '''
 import json, os
 from pathlib import Path
@@ -137,9 +141,9 @@ def test_missing_api_keys_files_are_silent(tmp_path, caplog):
 
 @pytest.fixture
 def wrapper(monkeypatch):
-    import api_wrapper.main as main_mod
     monkeypatch.delenv("VAULT_MASTER_KEY", raising=False)
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    import api_wrapper.main as main_mod
     for m in [m for m in sys.modules if m == "automation" or m.startswith("automation.")]:
         monkeypatch.delitem(sys.modules, m)
     monkeypatch.setattr(sys, "path", list(sys.path))
@@ -237,6 +241,35 @@ def test_decrypted_vault_not_retained_after_credentials_load(tmp_path, wrapper, 
     vault = sys.modules["automation.vault"].vault
     assert vault._data is None
     assert vault._fernet is None
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [("VAULT_FILE", "VAULT_PATH"), ("_data", "_cache"), ("_fernet", "_cipher")],
+    ids=["vault-file", "data-cache", "fernet-cache"],
+)
+def test_changed_vault_module_contract_fails_closed(tmp_path, wrapper, monkeypatch, old, new):
+    """Wiping the decrypted vault relies on private names: if one is renamed, refuse before reading anything."""
+    parent = _vault_parent(tmp_path)
+    (parent / "automation" / "vault.py").write_text(STUB_VAULT.replace(old, new))
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(_creds(tmp_path, FULL_SECTION)))
+    with pytest.raises(RuntimeError, match="vault module contract"):
+        wrapper._load_stripe_config(vault_parent=str(parent))
+    assert sys.modules["automation.vault"].seen == []
+    assert "VAULT_MASTER_KEY" not in os.environ
+
+
+def test_vault_cached_under_another_name_fails_closed(tmp_path, wrapper, monkeypatch):
+    """`_data` still declared but no longer the cache: wiping it would leave the decrypted vault in memory."""
+    parent = _vault_parent(tmp_path)
+    stub = STUB_VAULT.replace("self._data", "self._cache").replace(
+        "self._cache = None", "self._cache = None\n        self._data = None", 1
+    )
+    (parent / "automation" / "vault.py").write_text(stub)
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(_creds(tmp_path, FULL_SECTION)))
+    with pytest.raises(RuntimeError, match="vault module contract"):
+        wrapper._load_stripe_config(vault_parent=str(parent))
+    assert "VAULT_MASTER_KEY" not in os.environ
 
 
 @pytest.mark.parametrize("present", ["vault.json.enc", "vault_key"])
