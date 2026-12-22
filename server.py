@@ -143,8 +143,12 @@ class ApiKeyManager:
             raise RuntimeError("file locking unavailable")
         self._data_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self._data_path.with_name(self._data_path.name + ".lock")
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o660)
         try:
+            # The umask may have closed it, or an older version left it 0600: the sibling
+            # service user opens this same file through the group. Only the owner can chmod.
+            if os.fstat(fd).st_uid == os.geteuid():
+                os.fchmod(fd, 0o660)
             deadline = time.monotonic() + _STORE_LOCK_TIMEOUT_SECONDS
             while True:
                 try:
